@@ -1,0 +1,29 @@
+# rwkv-sim: the RWKV recall model of the JSchoreels/anki fork as a command-line program.
+# The fork's core is found at ./anki/rslib (build.sh fetches it at the pinned commit and
+# applies the patches in ./patches).
+
+[package]
+name = "rwkv-sim"
+version = "0.4.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+exclude = ["anki"]
+
+[dependencies]
+anki = { path = "anki/rslib" }
+anyhow = "1.0.98"
+# musl's own allocator is slow with many threads
+mimalloc = { version = "0.1", default-features = false }
+# the core's own SQLite, for the engine's tables in a checkpoint file
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

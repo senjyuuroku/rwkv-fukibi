@@ -1,0 +1,11 @@
+{
+    "enabled": true,
+    "answer_method": "auto",
+    "presets_without_a_choice_use_rwkv": true,
+    "deck_options_placement": "fork",
+    "quick_refresh_near_target": 512,
+    "quick_refresh_lowest": 256,
+    "full_refresh_max_age_secs": 120,
+    "full_refresh_slice": 2048,
+    "always_refresh_before_next_card": false
+}

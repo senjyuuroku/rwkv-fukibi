@@ -1,0 +1,168 @@
+name: Engines
+
+# Builds the engine (engine/) for every system from the fork's source and runs the
+# add-on's tests with what was built. The binaries are artifacts of the run; the ones
+# that pass go into the branch engines.
+#
+# Runs when the engine's source or build files, or this file, change (not for
+# engine/README.md alone). The macOS jobs cost ten times the minutes of the others: a
+# run started by hand can leave them out (macos: false), for work in progress. What
+# goes into the branch engines comes from a run with them.
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: "Build and test on macOS too (ten times the minutes)"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "engine/src/**"
+      - "engine/Cargo.toml"
+      - "engine/Cargo.lock"
+      - "engine/CORE_COMMIT"
+      - "engine/rust-toolchain.toml"
+      - "engine/build.sh"
+      - "engine/patches/**"
+      - ".github/workflows/engines.yml"
+
+concurrency:
+  group: engines-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          rustup toolchain install 1.99.0 --profile minimal
+          pip install ziglang==0.13.0 cargo-zigbuild
+      - name: Build
+        run: |
+          mkdir built
+          engine/build.sh x86_64-unknown-linux-musl
+          cp engine/target/x86_64-unknown-linux-musl/release/rwkv-sim built/rwkv-sim-linux-x86_64
+          engine/build.sh x86_64-pc-windows-gnu
+          cp engine/target/x86_64-pc-windows-gnu/release/rwkv-sim.exe built/rwkv-sim-windows-x86_64.exe
+          file built/*; ls -la built
+          git -C engine/anki rev-parse HEAD
+          git -C engine/anki diff --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engines-linux-windows
+          path: built
+
+  macos:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.macos }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          brew install protobuf
+      - name: Build
+        run: |
+          mkdir built
+          for arch in aarch64 x86_64; do
+            engine/build.sh "$arch-apple-darwin"
+            out="built/rwkv-sim-macos-$arch"
+            cp "engine/target/$arch-apple-darwin/release/rwkv-sim" "$out"
+            # Apple Silicon runs nothing unsigned; stripping can spoil the linker's own signature
+            codesign --force --sign - "$out"
+            codesign --verify --verbose "$out"
+            file "$out"; ls -la "$out"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engines-macos
+          path: built
+
+  test:
+    needs: [linux-windows, macos]
+    # (also when the macOS build was left out)
+    if: ${{ !cancelled() && needs.linux-windows.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && !inputs.macos && '["ubuntu-24.04", "windows-2022"]' || '["ubuntu-24.04", "windows-2022", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      RWKV_ENGINES: ${{ github.workspace }}/engines
+      RWKV_TEST_OUT: ${{ github.workspace }}/test-output
+      # The engine's second protocol (test_library.py, engine_protocol): the engines
+      # built here must have it, and predict_fields (engine_predict_fields, patch 0001);
+      # the engines of the branch as they were, to try their
+      # state files with; files of the fork the checks use.
+      RWKV_REQUIRE_PROTOCOL: "2"
+      RWKV_REQUIRE_CAPABILITIES: "predict_fields"
+      RWKV_SHIPPED_ENGINES: ${{ github.workspace }}/engines-before
+      RWKV_FORK_FILES: ${{ github.workspace }}/fork-files
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: engines
+          path: engines
+      - name: The engines of the branch, before the new ones replace them
+        shell: bash
+        run: |
+          mkdir engines-before
+          cp engines/rwkv-sim-* engines-before/
+      - name: Files of the fork for the checks
+        shell: bash
+        run: |
+          # the answer-time head of sm92, at the commit the engine is built from; the
+          # fork's own test data for it, which its release tag adds to that commit
+          mkdir fork-files
+          fork=https://raw.githubusercontent.com/JSchoreels/anki
+          curl -sSfL --retry 3 -o fork-files/sm118.time_head.f32.bin "$fork/$(cat engine/CORE_COMMIT)/qt/aqt/rwkv_inference/sm118/time_head.f32.bin"
+          curl -sSfL --retry 3 -o fork-files/sm92-time-vectors.json.gz "$fork/7259f40e12c78646da75b548f7129baeef93d4cb/rslib/src/rwkv/testdata/sm92-time-vectors.json.gz"
+          ls -la fork-files
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: engines-*
+          path: engines
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Libraries Qt needs without a display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss3 libxcomposite1 libxdamage1 libxrandr2 \
+            libxkbcommon0 libasound2t64 libegl1 libgl1 libxkbfile1 libxcb-cursor0 libxtst6 libxi6 \
+            libfontconfig1 libdbus-1-3 libxshmfence1
+      - name: Stock Anki
+        run: python -m pip install anki==26.09.4 aqt==26.09.4
+      - name: The add-on on the anki library
+        run: python test/test_library.py
+      - name: The same with the Intel engine under Rosetta
+        if: runner.os == 'macOS'
+        run: |
+          softwareupdate --install-rosetta --agree-to-license || true
+          RWKV_ENGINE_ARCH=x86_64 python test/test_library.py
+      - name: The add-on in the Anki application
+        # (without a display; not known to work on a Mac runner)
+        continue-on-error: ${{ runner.os == 'macOS' }}
+        run: python test/test_app.py
+      - name: The engine's requests, timed
+        run: python test/measure_engine.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-${{ matrix.os }}
+          path: test-output
+          if-no-files-found: ignore

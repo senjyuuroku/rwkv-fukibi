@@ -1,0 +1,6 @@
+{
+    "package": "rwkv_fukibi",
+    "name": "rwkv-fukibi — RWKV Review Order & Curve for Anki",
+    "min_point_version": 260900,
+    "human_version": "1.0.0"
+}

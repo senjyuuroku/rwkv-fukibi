@@ -1,0 +1,3 @@
+[toolchain]
+# the version the fork's core is built with
+channel = "1.99.0"

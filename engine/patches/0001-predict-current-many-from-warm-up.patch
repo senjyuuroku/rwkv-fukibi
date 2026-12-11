@@ -1,0 +1,76 @@
+diff --git a/rslib/src/rwkv/engine.rs b/rslib/src/rwkv/engine.rs
+--- a/rslib/src/rwkv/engine.rs
++++ b/rslib/src/rwkv/engine.rs
+@@ -1607,6 +1607,47 @@ impl RwkvInference {
+         io::Write::flush(&mut out)
+     }
+ 
++    /// Curve retrievability, current interval and current S90 of each query
++    /// on the resident warm-up state, from the query row alone: the values
++    /// `predict_many` gives for the same queries, without the simulated
++    /// answers (which only the answers' intervals need) and without copying
++    /// the states.
++    pub fn predict_current_many_from_warm_up(
++        &mut self,
++        inputs: &[ReviewInput],
++    ) -> io::Result<Vec<(Option<f32>, Option<u32>, Option<f32>)>> {
++        for input in inputs {
++            if !input.is_query {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    "RWKV batched prediction only supports query inputs",
++                ));
++            }
++        }
++        let features = inputs
++            .iter()
++            .map(|input| self.features.features_for(input))
++            .collect::<Vec<_>>();
++        let work_items = inputs
++            .iter()
++            .zip(features)
++            .map(|(input, features)| ReviewPredictionBorrowedWorkItem {
++                features,
++                state: self.warm_up_states.state_ref(input),
++            })
++            .collect::<Vec<_>>();
++        let this = &*self;
++        Ok(this.model.review_many_borrowed(&work_items, |index, heads| {
++            let input = &inputs[index];
++            let (current_interval, current_s90) = this.current_intervals(input, &heads);
++            (
++                current_curve_retrievability(input, &heads.curve),
++                current_interval,
++                current_s90,
++            )
++        }))
++    }
++
+     /// Instant recall and button probabilities of each query request, from
+     /// the query row alone: no simulated answers, which only intervals need.
+     pub fn predict_query_outputs_many(
+diff --git a/rslib/src/rwkv/runtime.rs b/rslib/src/rwkv/runtime.rs
+--- a/rslib/src/rwkv/runtime.rs
++++ b/rslib/src/rwkv/runtime.rs
+@@ -994,6 +994,21 @@ impl RwkvRuntime {
+         })
+     }
+ 
++    /// See [`super::RwkvInference::predict_current_many_from_warm_up`]: the
++    /// release's curve for a paired runtime, none for an instant-only one
++    /// (as `predict_many`).
++    pub fn predict_current_many_from_warm_up(
++        &mut self,
++        inputs: &[ReviewInput],
++    ) -> io::Result<Vec<(Option<f32>, Option<u32>, Option<f32>)>> {
++        if self.is_instant_only() {
++            return Ok(vec![(None, None, None); inputs.len()]);
++        }
++        dispatch!(self, engine, engine.predict_current_many_from_warm_up(inputs), pair => {
++            pair.release.predict_current_many_from_warm_up(inputs)
++        })
++    }
++
+     pub fn predict_retrievability_many(
+         &mut self,
+         requests: Vec<ReviewPredictionRequest>,
