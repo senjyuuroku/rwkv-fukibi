@@ -83,6 +83,12 @@ jobs:
             codesign --verify --verbose "$out"
             file "$out"; ls -la "$out"
           done
+          engine/build.sh aarch64-apple-ios
+          out="built/rwkv-sim-ios-aarch64"
+          cp "engine/target/aarch64-apple-ios/release/rwkv-sim" "$out"
+          codesign --force --sign - "$out"
+          codesign --verify --verbose "$out"
+          file "$out"; ls -la "$out"
       - uses: actions/upload-artifact@v4
         with:
           name: engines-macos

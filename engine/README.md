@@ -33,9 +33,10 @@
 ./engine/build.sh x86_64-unknown-linux-musl
 ./engine/build.sh x86_64-pc-windows-gnu
 
-# macOS targets (run on macOS with protoc and rustup)
+# macOS / iOS targets (run on macOS with Xcode, protoc, and rustup)
 ./engine/build.sh aarch64-apple-darwin
 ./engine/build.sh x86_64-apple-darwin
+./engine/build.sh aarch64-apple-ios
 ```
 
 Release targets built by `.github/workflows/engines.yml` and stored on the `engines` branch:
@@ -46,6 +47,7 @@ Release targets built by `.github/workflows/engines.yml` and stored on the `engi
 | `rwkv-sim-windows-x86_64.exe` | `x86_64-pc-windows-gnu` |
 | `rwkv-sim-macos-aarch64` | `aarch64-apple-darwin` (ad-hoc signed) |
 | `rwkv-sim-macos-x86_64` | `x86_64-apple-darwin` (ad-hoc signed) |
+| `rwkv-sim-ios-aarch64` | `aarch64-apple-ios` (ad-hoc signed) |
 
 ### Bundled Model Weights
 

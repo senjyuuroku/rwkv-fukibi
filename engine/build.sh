@@ -41,6 +41,11 @@ OUT=${CARGO_TARGET_DIR:-target}
 if [ -z "$TARGET" ]; then
   cargo build --release
   ls -la "$OUT"/release/rwkv-sim*
+elif [[ "$TARGET" == *apple-ios* ]]; then
+  rustup target add "$TARGET"
+  env -u MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}" \
+    cargo build --release --target "$TARGET"
+  ls -la "$OUT/$TARGET/release/rwkv-sim"
 elif [[ "$TARGET" == *apple* ]]; then
   rustup target add "$TARGET"
   cargo build --release --target "$TARGET"

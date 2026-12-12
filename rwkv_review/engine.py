@@ -32,6 +32,8 @@ def binary_path() -> str | None:
     # for the tests: the Intel engine on an Apple Silicon Mac, where Rosetta runs it
     arch = os.environ.get("RWKV_ENGINE_ARCH") or arch
     system = {"linux": "linux", "darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform)
+    if system == "ios" and not os.environ.get("RWKV_ENGINE_ARCH"):
+        arch = "aarch64"
     name = f"rwkv-sim-{system}-{arch}" + (".exe" if system == "windows" else "")
     path = os.path.join(HERE, "bin", name)
     return path if os.path.exists(path) else None
