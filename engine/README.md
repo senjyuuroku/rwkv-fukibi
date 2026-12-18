@@ -4,7 +4,7 @@
 
 ## Source & Patches
 
-`engine/build.sh` checks out `JSchoreels/anki` at the commit pinned in `engine/CORE_COMMIT` (`b9fa84c87ec07b85c6d803290ca62c08c5d60060`, `26.11b1+fsrs7.build.124`), applies all patches in `engine/patches/`, and builds the release binary (`lto = true`, `codegen-units = 1`, mimalloc global allocator).
+`engine/build.sh` checks out `JSchoreels/anki` at the commit pinned in `engine/CORE_COMMIT` (`fd2ec2dba48d927e0461f81840c0ed88fd881270`, `26.11b1+fsrs7.build.127`), applies all patches in `engine/patches/`, and builds the release binary (`lto = true`, `codegen-units = 1`, mimalloc global allocator).
 
 | Patch | Addition | Purpose |
 |---|---|---|

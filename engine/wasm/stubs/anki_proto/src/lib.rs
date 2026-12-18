@@ -61,3 +61,27 @@ pub mod decks {
     }
     impl prost::Message for Deck {}
 }
+
+pub mod scheduler {
+    pub mod rwkv_historical_review_inputs_response {
+        #[derive(Clone, Debug, Default)]
+        pub struct Review {
+            pub review_id: i64,
+            pub card_id: i64,
+            pub note_id: i64,
+            pub deck_id: i64,
+            pub preset_id: i64,
+            pub ease: i64,
+            pub duration_millis: i64,
+            pub review_kind: i64,
+            pub interval_days: i64,
+            pub ease_factor: i64,
+            pub card_type: i64,
+            pub day_offset: i64,
+            pub elapsed_days: i64,
+            pub elapsed_seconds: i64,
+            pub show_millis: i64,
+        }
+        impl prost::Message for Review {}
+    }
+}

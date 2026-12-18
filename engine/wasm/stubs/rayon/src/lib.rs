@@ -107,7 +107,14 @@ pub mod iter {
     }
     impl<I: Iterator> ParallelIterator for I {}
 
-    pub trait IndexedParallelIterator: ParallelIterator {}
+    pub trait IndexedParallelIterator: ParallelIterator {
+        fn zip_eq<Z>(self, other: Z) -> std::iter::Zip<Self, Z::IntoIter>
+        where
+            Z: IntoIterator,
+        {
+            self.zip(other)
+        }
+    }
     impl<I: Iterator> IndexedParallelIterator for I {}
 }
 
