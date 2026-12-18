@@ -55,6 +55,9 @@ jobs:
       - name: How the add-on picks, starts and talks to its engine
         if: runner.os == 'Linux'
         run: python test/test_engine.py
+      - name: Build 126/127 parity (minimums, custom study, metrics, status)
+        if: runner.os == 'Linux'
+        run: python test/test_build127.py
       - name: The add-on in the Anki application
         run: python test/test_app.py
       - name: Is there a WebAssembly engine on the branch engines?

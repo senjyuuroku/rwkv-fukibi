@@ -845,7 +845,8 @@ def step() -> None:
             focus = type(current_window()).__name__
             mw.activateWindow()
             mw.web.setFocus()
-            event("before_undo", revlog=revlog(), question=state["question"], undo=mw.col.undo_status().undo, last_answered=log["answers"][-2]["card"], focus=[focus, type(current_window()).__name__])
+            last_answered = next(a["card"] for a in reversed(log["answers"]) if "ease" in a)
+            event("before_undo", revlog=revlog(), question=state["question"], undo=mw.col.undo_status().undo, last_answered=last_answered, focus=[focus, type(current_window()).__name__])
             state["question"] = None
             mw.undo()
             go("after_undo")
@@ -950,7 +951,34 @@ def step() -> None:
             go("deck_list")
     elif phase == "deck_list":
         mw.moveToState("deckBrowser")
-        go("window")
+        addon()._status_monitor.refresh()
+        addon()._dashboard.update_toolbar()
+        state["dash_info"] = {}
+        mw.toolbarWeb.evalWithCallback(
+            '(() => { const el = document.getElementById("rwkv"); const links = Array.from(document.querySelectorAll("a.hitem")).map(a => a.id); return el ? {text: el.textContent.trim(), state: el.dataset.state || "", title: el.title || "", links} : null; })()',
+            lambda r: state["dash_info"].__setitem__("toolbar", r),
+        )
+        addon()._dashboard.open()
+        go("dashboard")
+    elif phase == "dashboard":
+        dlg = addon()._dashboard.dialog
+        if dlg is not None and dlg.ready and "toolbar" in state["dash_info"] and "page" not in state["dash_info"] and not state["dash_info"].get("asked"):
+            state["dash_info"]["asked"] = True
+            dlg._command("rwkv:diagnostics")
+            dlg.web.evalWithCallback(
+                '(() => ({tabs: Array.from(document.querySelectorAll(".tab-btn")).map(b => b.dataset.tab), status: (document.querySelector(".status-pill") || {}).textContent || "", model: (document.querySelector(".model-badge") || {}).textContent || "", hasReport: !!document.querySelector(".report-box")}))()',
+                lambda r: state["dash_info"].__setitem__("page", r),
+            )
+        if "page" in state["dash_info"] and dlg is not None:
+            event(
+                "dashboard",
+                toolbar=state["dash_info"]["toolbar"],
+                page=state["dash_info"]["page"],
+                report_len=len(dlg.report or ""),
+                monitor=list(addon()._status_monitor.current or ()),
+            )
+            dlg.close()
+            go("window")
     elif phase == "window":
         # the add-on's window: what the deck options screen cannot hold
         from rwkv_review.dialog import Dialog, show_calibration

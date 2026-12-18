@@ -12,7 +12,7 @@ For user-facing installation and usage instructions, see [README.md](../README.m
 |---|---|
 | `rwkv_review/` | Desktop Anki add-on source (Python + injected JS for Deck Options, Reviewer, Card Info, and Statistics). |
 | `engine/` | Standalone Rust engine (`rwkv-sim`) wrapping `JSchoreels/anki`'s `rslib/src/rwkv` at the commit pinned in `engine/CORE_COMMIT` plus additive patches in `engine/patches/`. |
-| `test/` | Automated test suites (`test_library.py` headless, `test_app.py` full Qt/Anki GUI, `test_engine.py` engine selection and transport, `test_wasm.py` WebAssembly engine against the native one) and benchmark scripts (`measure_*.py`), all running on generated synthetic data. |
+| `test/` | Automated test suites (`test_library.py` headless, `test_app.py` full Qt/Anki GUI, `test_engine.py` engine selection and transport, `test_wasm.py` WebAssembly engine against the native one, `test_build127.py` build 126/127 parity) and benchmark scripts (`measure_*.py`), all running on generated synthetic data. |
 | `package.sh` | Builds a distributable `rwkv_fukibi.ankiaddon` archive from `rwkv_review/` and an engines directory. |
 | `.github/workflows/` | CI pipelines: `engines.yml` (cross-platform Rust builds, the WebAssembly build in a job of its own, full tests), `test.yml` (Linux/Windows add-on tests), `package.yml` (packaging + GitHub Release on `v*` tags). |
 
@@ -37,7 +37,8 @@ For user-facing installation and usage instructions, see [README.md](../README.m
 | `workload.py`, `workload_messages.py` | Drives `simulate_workload`, `compare_workloads`, and `forecast_workload` on a cloned engine process with cancellation and protobuf message compatibility. |
 | `calibration.py`, `calibration_window.py`, `fsrs.py`, `fsrs_tools.py` | Chunked history reader (`InParts`), FSRS-6 replay and 5-fold held-out calibration via Anki's optimizer, UM+, AUC, log loss, and Deck Options FSRS-6 preview/optimization tools. |
 | `retrievability_cache.py`, `memorised.py`, `stats_graph.py`, `stats_graph.js`, `fsrs_api.py`, `scheduler_api.py` | Local SQLite retrievability cache (`rwkv-state-cache/collection.retrievability-cache.sqlite`), day-by-day memorised history, native *Card Retrievability* RWKV series, and fork-compatible `Collection` / `aqt.rwkv_scheduler` APIs for Search Stats Extended and other add-ons. |
-| `first_run.py`, `prompts.py`, `preferences.py`, `dialog.py` | One-time first-run preset helper, fork-compatible build/rebuild prompts, Preferences → Review checkboxes, and the Tools status/calibration window. |
+| `first_run.py`, `prompts.py`, `preferences.py`, `dialog.py`, `diagnostics.py` | One-time first-run preset helper, fork-compatible build/rebuild prompts, Preferences → Review checkboxes, privacy-safe diagnostics report, and the Tools status/precision/calibration window. |
+| `status.py`, `metrics.py`, `dashboard.py`, `dashboard.js` | Top-toolbar `RWKV` status indicator (green/gold/red/gray dot) and non-modal RWKV dashboard window (30-day Daily Recall, Calibration, UM+, State files, Rebuild / Prepare Calibration, Export Diagnostics). |
 
 ---
 

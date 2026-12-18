@@ -303,6 +303,11 @@ def main() -> None:
     check(events["started_again"]["replayed"] <= 40, f"Start again brings the model back from its saved state ({events['started_again']['replayed']} replayed)")
     check(events["deck_list"]["state"] == "deckBrowser" and events["deck_list"]["count"] == events["deck_list"]["reviewer"], "the deck list after reviewing shows the reviewer's count")
     window = events["window"]
+    dash = events.get("dashboard") or {}
+    tb = dash.get("toolbar") or {}
+    check(tb.get("text") == "RWKV" and tb.get("state") == "ready" and "rwkv" in (tb.get("links") or []), f"top toolbar shows RWKV indicator with ready dot ({tb})")
+    page_d = dash.get("page") or {}
+    check(page_d.get("hasReport") and dash.get("report_len", 0) > 100 and dash.get("monitor") == ["ready", "Context loaded"], f"RWKV dashboard opens, tracks status, and generates diagnostics ({dash})")
     check("ready" in window["status"] and window["session"], "the add-on's window shows the model's status")
     check(not window["settings"] and "deck options" in window["pointer"], "it holds no settings any more, and says where they are")
     check(not window["model_choice"], "the model is no longer chosen there: it is in the deck options, where the fork has it")

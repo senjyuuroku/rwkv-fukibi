@@ -1,6 +1,6 @@
 # Fork Parity Matrix
 
-Feature-by-feature comparison between the [JSchoreels/anki](https://github.com/JSchoreels/anki) fork (at `26.11b1+fsrs7.build.124`, commit `b9fa84c87`) and **rwkv-fukibi** running on unmodified Anki `26.09.4+`.
+Feature-by-feature comparison between the [JSchoreels/anki](https://github.com/JSchoreels/anki) fork (at `26.11b1+fsrs7.build.127`, commit `fd2ec2dba`) and **rwkv-fukibi** running on unmodified Anki `26.09.4+`.
 
 **Status legend:**
 - **Same** — Matches the fork's behavior and storage format (verified by automated checks in `test/test_library.py` and/or `test/test_app.py`).
@@ -16,7 +16,7 @@ Feature-by-feature comparison between the [JSchoreels/anki](https://github.com/J
 | **RWKV-Instant scheduling** | Near-complete | Matches review history, recall due/order rules, limits, daily/subdeck minimums, repeat spacing, sibling burying, interday learning order, new/review mixing, refresh policy (`precompute`, `refresh_interval`, `candidate_refresh`), undo, and sync. New-card gather order by RWKV recall is not supported. |
 | **RWKV-Curve scheduling** | Complete (FSRS-6 fallback) | Matches 4-button curve intervals, sub-day intervals (< 12 h), PAVA monotonicity, S90 stability storage, ChaCha12 fuzz, load balancer, preview exclusion, and bulk rescheduling. Does not keep a separate `s_int` field or Dynamic DR per-button targets. |
 | **FSRS & general scheduling** | Partial (FSRS-6 only) | Implements skip learning/relearning queues, same-day Again lapse suppression, young-leech filtering, and all FSRS-6 Deck Options tools. No FSRS-7 (34 params / dual stability), Dynamic DR, or custom review fuzz ranges. |
-| **Deck Options & Reviewer UI** | Near-complete | Fork-compatible settings in Deck Options, Preferences → Review toggles (fuzz delta, RWKV recall overlay), timebox progress bar, pending `…` counts, and first-run preset helper. |
+| **Deck Options & Reviewer UI** | Near-complete | Fork-compatible settings in Deck Options (including per-deck and Today-only RWKV-Instant minimums), top-bar **RWKV** status dot and dashboard (Daily recall, Calibration, UM+, State files), Preferences → Review toggles (fuzz delta, RWKV recall overlay), timebox progress bar, pending `…` counts, and first-run preset helper. |
 | **Card Info & Statistics** | Complete for RWKV/FSRS-6 | Full Card Info rows (including SM92 answer-time predictions), native *Card Retrievability* RWKV series, local retrievability cache, and full API compatibility with standalone Search Stats Extended. |
 | **Searches & Filtered Decks** | Complete where Python sees queries | `prop:rwkv:r`, `prop:rwkv-curve:r`, `is:rwkv:due`, `is:rwkv-curve:due`, `is:fsrs:due`, `is:due` (following RWKV-Instant on active presets), and retrievability-ordered filtered decks work in Browser, Statistics, and Filtered Decks. Not available in Rust-only FSRS search boxes or mobile clients. |
 | **Workload Simulations** | Complete (Curve & Comparison) | Deck Options *FSRS / RWKV Efficiency Comparison* and add-on APIs (`simulate`, `compare`, Curve `forecast`) via `aqt.rwkv_scheduler`. RWKV-Instant forecast is not exposed in the add-on UI. |
@@ -34,7 +34,7 @@ Feature-by-feature comparison between the [JSchoreels/anki](https://github.com/J
 | Review sort orders (ascending/descending recall, relative overdueness, and all Anki orders) | **Same** | `session.py` (`_queue`, `_order_key`) |
 | Random order resampled on queue refresh | **Same** | `session.py` (`salt`) |
 | Daily review limits (preset, deck, today-only, parent caps, *Limits start from top*, *New cards ignore review limit*) | **Same** | `session.py` (`_queue`, `decks`) |
-| Daily minimums & *Also honor subdeck minimums* (including filtered-deck credit) | **Same** | `session.py` (`_queue`, `waiting_in_filtered_decks`) |
+| Daily minimums (preset, deck, today-only) & *Also honor subdeck minimums* (including filtered-deck credit & Custom Study extension tracking) | **Same** | `settings.py`, `session.py`, `patch.py`, `deckoptions.js` (`_queue`, `waiting_in_filtered_decks`, `congratulations_info`) |
 | *Same-day reviews ignore review limit* (queue eligibility + `revToday` adjustment in undo step) | **Same** | `session.py`, `patch.py` (applies to review and interday learning cards; shown in Deck Options when RWKV-Instant is enabled). |
 | Unscored review cards fall back to Anki due date | **Same** | `session.py` |
 | Sibling burying (review & interday learning) | **Same** | `session.py` (`admit`) |
