@@ -38,12 +38,13 @@ def decks(self) -> dict[int, Deck]:
         name = deck["name"]
         parent = ids.get(name.rsplit("::", 1)[0]) if "::" in name else None
         day, done = deck.get("revToday", [today, 0])
-        done = int(done) if day == today else 0
+        raw_done = int(done) if day == today else 0
+        done_for_min = max(0, raw_done + (settings.review_limit_extension(deck, today) if day == today else 0))
         new_day, new_done = deck.get("newToday", [today, 0])
         new_today[did] = int(new_done) if new_day == today else 0
         new_done = new_today[did] if count_new else 0
         if deck.get("dyn"):
-            out[did] = Deck(name, parent, off, 0.9, 1 << 30, done, False, False, False, 9999, True)
+            out[did] = Deck(name, parent, off, 0.9, 1 << 30, done_for_min, False, False, False, 9999, True, 0)
             limits[did] = 1 << 30
             continue
         conf = presets.get(int(deck.get("conf", 1))) or presets.get(1) or {}
@@ -75,12 +76,13 @@ def decks(self) -> dict[int, Deck]:
             new_limit = conf.get("new", {}).get("perDay", 20)
         new_rem = int(new_limit) - new_today[did]
         if count_new:
-            new_rem = min(new_rem, limits[did] - done)
+            new_rem = min(new_rem, limits[did] - raw_done)
         new_rem = max(0, new_rem)
         respect = bool(deck.get(settings.DECK_SUBDECK_MINIMUMS_KEY, False))
         bury_reviews = bool(conf.get("rev", {}).get("bury", False))
         bury_interday = bool(conf.get("buryInterdayLearning", False))
-        out[did] = Deck(name, parent, parsed[conf_id], target, max(0, limits[did] - done), done, respect, bury_reviews, bury_interday, new_rem, False)
+        minimum = settings.effective_review_minimum(deck, parsed[conf_id], today)
+        out[did] = Deck(name, parent, parsed[conf_id], target, max(0, limits[did] - raw_done), done_for_min, respect, bury_reviews, bury_interday, new_rem, False, minimum)
     # (A review card's second and later answers of a day do not count
     # against the limit where the preset says so: they are not in the
     # decks' counts, patch.py sees to that when they are answered.)
@@ -159,7 +161,7 @@ def _queue(self, deck_id: int, deck_ids: list[int], decks: dict[int, Deck], rule
     while stack:
         did = stack.pop()
         deck = decks[did]
-        floor[did] = max(0, deck.preset.minimum_per_day - deck.done) if deck.preset.enabled else 0
+        floor[did] = max(0, deck.minimum - deck.done) if deck.preset.enabled else 0
         if deck.preset.enabled and deck.respect:
             for child in below.get(did, ()):
                 depth[child] = depth[did] + 1

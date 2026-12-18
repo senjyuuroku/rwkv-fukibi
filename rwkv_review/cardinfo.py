@@ -474,7 +474,8 @@ timings: list[float] = []  # seconds each set of rows took, the last few (for th
 
 def payload(col: Any, session: Any, card_id: int, fallback: str, **context: Any) -> dict[str, Any]:
     started = time.time()
-    now = int(started * 1000)
+    now_ms = context.pop("now_ms", None)
+    now = int(started * 1000) if now_ms is None else int(now_ms)
     found, retry = rows(col, session, card_id, fallback=fallback, now_ms=now, **context)
     out = {"card": str(card_id), "rows": [list(row) for row in found], "retry": retry, "t": now}
     kept.put(card_id, fallback, out)
@@ -500,20 +501,29 @@ def install(get_session: Callable[[], Any], starting: Callable[[], bool], enable
         return
     original = mediasrv.post_handlers["cardStats"]
 
-    def context() -> dict[str, Any]:
+    def context(for_card_id: int | None = None) -> dict[str, Any]:
         reviewer_card = None
+        now_ms = None
         try:
             if mw.state == "review" and mw.reviewer.card is not None:
                 reviewer_card = int(mw.reviewer.card.id)
+                if for_card_id is None or for_card_id == reviewer_card:
+                    ts = getattr(mw.reviewer.card, "timer_started", None)
+                    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) and ts > 0:
+                        now_ms = int(ts * 1000)
         except Exception:
             pass
-        return {"enabled_by_default": enabled_by_default(), "reviewer_card_id": reviewer_card, "starting": starting()}
+        out: dict[str, Any] = {"enabled_by_default": enabled_by_default(), "reviewer_card_id": reviewer_card, "starting": starting()}
+        if now_ms is not None and for_card_id is not None and for_card_id == reviewer_card:
+            out["now_ms"] = now_ms
+        return out
 
     def card_stats() -> Any:
         raw = original()
         try:
             stats = stats_pb2.CardStatsResponse.FromString(raw)
-            found = payload(mw.col, get_session(), int(stats.card_id), fallback_source(stats), **context())
+            cid = int(stats.card_id)
+            found = payload(mw.col, get_session(), cid, fallback_source(stats), **context(cid))
         except Exception:
             return raw  # Anki's own page, as it is
         reply = flask.make_response(raw)
@@ -537,7 +547,7 @@ def install(get_session: Callable[[], Any], starting: Callable[[], bool], enable
                     default_fallback = "FSRS" if mw.col.all_config().get("fsrs", False) else "SM2"
                 fallback = default_fallback
             try:
-                out.append(payload(mw.col, get_session(), card_id, fallback, **context()))
+                out.append(payload(mw.col, get_session(), card_id, fallback, **context(card_id)))
             except Exception:
                 out.append({"card": str(card_id), "rows": [], "retry": False})
         return json.dumps(out).encode("utf8")

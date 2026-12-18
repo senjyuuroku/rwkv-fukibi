@@ -141,12 +141,18 @@ def _did_load(dialog: Any) -> None:
     options = settings.collection_settings(col)
     config = mw.addonManager.getConfig(_addon) or {}
     placement = str(config.get("deck_options_placement", "fork")).lower()
+    deck_min = settings.deck_review_minimum(deck)
+    today_min = settings.deck_review_minimum_today(deck)
+    today_num = int(col.sched.today)
     init = {
         "prefix": PREFIX,
         "deck": int(deck["id"]),
         "sameDay": options.same_day,
         "skipQueues": options.skip_learning_queues,
         "respectSubdecks": bool(deck.get(settings.DECK_SUBDECK_MINIMUMS_KEY, False)),
+        "minimumDeckOverride": deck_min,
+        "minimumTodayOverride": today_min[0] if today_min is not None else None,
+        "minimumTodayActive": bool(today_min is not None and today_min[1] == today_num),
         "loadBalancer": options.load_balancer,
         # the page shows the leech action in words: the row's title and the text for suspending
         "leechAction": tr.scheduling_leech_action(),
@@ -669,6 +675,9 @@ def operation_did_execute(changes: Any, handler: Any) -> Saved | None:
         respect_subdeck_minimums=bool(pending.get("respectSubdecks", False)),
         apply_to_subdecks=bool(pending.get("applyToSubdecks", False)),
         load_balancer=pending["loadBalancer"] if isinstance(pending.get("loadBalancer"), bool) else None,
+        review_minimum_deck=pending["minimumDeckOverride"] if isinstance(pending.get("minimumDeckOverride"), int) and not isinstance(pending.get("minimumDeckOverride"), bool) else None,
+        review_minimum_today=pending["minimumTodayOverride"] if isinstance(pending.get("minimumTodayOverride"), int) and not isinstance(pending.get("minimumTodayOverride"), bool) else None,
+        review_minimum_today_active=bool(pending["minimumTodayActive"]) if "minimumTodayActive" in pending else None,
     )
     if not settings.deck_options_differ(col, deck_id, **values):
         return saved

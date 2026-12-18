@@ -59,6 +59,10 @@ FALLBACK_DECK = "RWKV review order (answering)"
 _original_queue: Callable[..., Any] | None = None
 _original_answer: Callable[..., Any] | None = None
 _original_tree: Callable[..., Any] | None = None
+_original_custom_study: Callable[..., Any] | None = None
+_original_extend_limits: Callable[..., Any] | None = None
+_original_congrats_info: Callable[..., Any] | None = None
+_original_congrats_handler: Callable[..., Any] | None = None
 
 
 class _State:
@@ -107,11 +111,15 @@ state = _State()
 
 def install(get_session: Callable[[], Any]) -> None:
     global _original_queue, _original_answer, _original_tree
+    global _original_custom_study, _original_extend_limits, _original_congrats_info
     if _original_queue is not None:
         return
     _original_queue = V3Scheduler.get_queued_cards
     _original_answer = V3Scheduler.answer_card
     _original_tree = SchedulerBase.deck_due_tree
+    _original_custom_study = SchedulerBase.custom_study
+    _original_extend_limits = SchedulerBase.extend_limits
+    _original_congrats_info = SchedulerBase.congratulations_info
 
     def failed(session: Any, err: Exception) -> None:
         session.last_error = repr(err)
@@ -187,6 +195,10 @@ def install(get_session: Callable[[], Any]) -> None:
         method = FILTERED if state.fell_back else (session.config.get("answer_method") or AUTO) if session is not None else AUTO
         on_top = state.queue_built and input.card_id == state.top
         before = _card_before(col, input.card_id)
+        if session is not None and session.ready:
+            shown_ms = _reviewer_question_shown_ms(int(input.card_id))
+            if shown_ms is not None:
+                session.note_question_shown(int(input.card_id), shown_ms)
         # (the fork's count of the day's reviews leaves out some repeats: see _repeat_outside_the_count)
         uncount = before is not None and _repeat_outside_the_count(col, before)
 
@@ -263,18 +275,161 @@ def install(get_session: Callable[[], Any]) -> None:
             return col.merge_undo_entries(step)
         return out
 
+    def custom_study(self: Any, request: Any) -> Any:
+        assert _original_custom_study is not None
+        out = _original_custom_study(self, request)
+        try:
+            if request.WhichOneof("value") == "review_limit_delta" and int(request.review_limit_delta):
+                step = self.col.undo_status().last_step
+                if settings.record_review_limit_extension(self.col, int(request.deck_id), int(request.review_limit_delta)):
+                    try:
+                        if step:
+                            self.col.merge_undo_entries(step)
+                    except Exception:
+                        pass
+                    session = get_session()
+                    if session is not None:
+                        session.settings_changed(decks=False)
+        except Exception:
+            pass
+        return out
+
+    def extend_limits(self: Any, new: int, rev: int) -> Any:
+        assert _original_extend_limits is not None
+        out = _original_extend_limits(self, new, rev)
+        try:
+            if int(rev):
+                if settings.record_review_limit_extension(self.col, int(self.col.decks.get_current_id()), int(rev)):
+                    session = get_session()
+                    if session is not None:
+                        session.settings_changed(decks=False)
+        except Exception:
+            pass
+        return out
+
+    def congratulations_info(self: Any) -> Any:
+        assert _original_congrats_info is not None
+        info = _original_congrats_info(self)
+        adjust_congrats_info(self.col, get_session(), info)
+        return info
+
     V3Scheduler.get_queued_cards = get_queued_cards  # type: ignore[method-assign]
     V3Scheduler.answer_card = answer_card  # type: ignore[method-assign]
     SchedulerBase.deck_due_tree = deck_due_tree  # type: ignore[method-assign]
+    SchedulerBase.custom_study = custom_study  # type: ignore[method-assign]
+    SchedulerBase.extend_limits = extend_limits  # type: ignore[method-assign]
+    SchedulerBase.congratulations_info = congratulations_info  # type: ignore[method-assign]
+
+
+def install_congrats_gui(get_session: Callable[[], Any]) -> None:
+    """Patches Anki's webview `congratsInfo` endpoint so the end-of-study
+    screen agrees with RWKV-Instant's uncapped vs. capped deck counts."""
+    global _original_congrats_handler
+    import aqt
+    import aqt.mediasrv as mediasrv
+    from anki.scheduler_pb2 import CongratsInfoResponse
+
+    if _original_congrats_handler is not None or "congratsInfo" not in mediasrv.post_handlers:
+        return
+    original = mediasrv.post_handlers["congratsInfo"]
+    _original_congrats_handler = original
+
+    def congrats_info() -> Any:
+        raw = original()
+        try:
+            col = getattr(aqt.mw, "col", None)
+            if col is None or not isinstance(raw, (bytes, bytearray)):
+                return raw
+            info = CongratsInfoResponse.FromString(raw)
+            if adjust_congrats_info(col, get_session(), info):
+                return info.SerializeToString()
+        except Exception:
+            pass
+        return raw
+
+    mediasrv.post_handlers["congratsInfo"] = congrats_info
+
+
+def adjust_congrats_info(col: Any, session: Any, info: Any) -> bool:
+    """Matches upstream `congrats.rs`: when the selected deck uses RWKV-Instant,
+    `review_remaining` reflects whether uncapped due reviews exceed the capped
+    review count."""
+    if session is None or not session.ready or session._busy.reentered():
+        return False
+    try:
+        current = int(col.decks.get_current_id())
+        deck = col.decks.get(current, default=False)
+        if not deck or deck.get("dyn"):
+            return False
+        decks = session.decks()
+        d_obj = decks.get(current)
+        if d_obj is None or not d_obj.preset.enabled:
+            return False
+        tree = col.sched.deck_due_tree(current)
+        node = _find_tree_node(tree, current)
+        if node is None:
+            return False
+        uncapped = state.uncapped_by_deck.get(current, int(node.review_count))
+        info.review_remaining = uncapped > int(node.review_count)
+        return True
+    except Exception:
+        return False
+
+
+def _find_tree_node(node: Any, deck_id: int) -> Any:
+    if node is None:
+        return None
+    if int(getattr(node, "deck_id", 0)) == deck_id:
+        return node
+    for child in getattr(node, "children", ()):
+        found = _find_tree_node(child, deck_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _reviewer_question_shown_ms(card_id: int) -> int | None:
+    """Returns `int(card.timer_started * 1000)` if `card_id` is currently shown
+    in Anki's reviewer with a valid finite positive start time (build 126)."""
+    try:
+        import aqt
+
+        mw = getattr(aqt, "mw", None)
+        reviewer = getattr(mw, "reviewer", None) if mw is not None else None
+        card = getattr(reviewer, "card", None) if reviewer is not None else None
+        if card is None or int(card.id) != card_id:
+            return None
+        started = getattr(card, "timer_started", None)
+        if isinstance(started, (int, float)) and not isinstance(started, bool) and math.isfinite(started) and started > 0:
+            return int(started * 1000)
+    except Exception:
+        pass
+    return None
 
 
 def uninstall() -> None:
     global _original_queue, _original_answer, _original_tree
+    global _original_custom_study, _original_extend_limits, _original_congrats_info, _original_congrats_handler
     if _original_queue is not None:
         V3Scheduler.get_queued_cards = _original_queue  # type: ignore[method-assign]
         V3Scheduler.answer_card = _original_answer  # type: ignore[method-assign]
         SchedulerBase.deck_due_tree = _original_tree  # type: ignore[method-assign]
+        if _original_custom_study is not None:
+            SchedulerBase.custom_study = _original_custom_study  # type: ignore[method-assign]
+        if _original_extend_limits is not None:
+            SchedulerBase.extend_limits = _original_extend_limits  # type: ignore[method-assign]
+        if _original_congrats_info is not None:
+            SchedulerBase.congratulations_info = _original_congrats_info  # type: ignore[method-assign]
         _original_queue = _original_answer = _original_tree = None
+        _original_custom_study = _original_extend_limits = _original_congrats_info = None
+    if _original_congrats_handler is not None:
+        try:
+            import aqt.mediasrv as mediasrv
+
+            mediasrv.post_handlers["congratsInfo"] = _original_congrats_handler
+        except Exception:
+            pass
+        _original_congrats_handler = None
     state.last = None
     state.queue_built = False
     state.fell_back = False

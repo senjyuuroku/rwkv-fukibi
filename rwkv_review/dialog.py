@@ -14,6 +14,7 @@ from typing import Any, Callable
 from aqt import mw
 from aqt.qt import (
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFontDatabase,
@@ -27,7 +28,14 @@ from aqt.qt import (
 )
 from aqt.utils import showInfo, tooltip
 
-from . import calibration_window, deckoptions, diagnostics, engine, first_run, patch, settings
+from . import calibration_window, deckoptions, diagnostics, engine, first_run, models, patch, settings
+
+PRECISION_CHOICES = (
+    ("compact_lowrank", "compact_lowrank (default, smallest memory)"),
+    ("int8", "int8 (higher accuracy, ~3–4× memory)"),
+    ("compact_cards_int4", "compact_cards_int4 (compact, int4 cards)"),
+    ("f32", "f32 (exact, largest memory)"),
+)
 
 SETTINGS_ARE = {
     "fork": (
@@ -78,6 +86,34 @@ class Dialog(QDialog):
         self.pointer = QLabel(SETTINGS_ARE.get(placement, SETTINGS_ARE["fork"]))
         self.pointer.setWordWrap(True)
         layout.addWidget(self.pointer)
+
+        precision_row = QHBoxLayout()
+        precision_row.setContentsMargins(0, 6, 0, 0)
+        precision_row.addWidget(QLabel("State precision:"))
+        self.precision_box = QComboBox(self)
+        for value, label in PRECISION_CHOICES:
+            self.precision_box.addItem(label, value)
+        profile = mw.pm.profile if getattr(mw, "pm", None) is not None else None
+        self._current_precision = models.precision_for_profile(profile, config)
+        idx = self.precision_box.findData(self._current_precision)
+        if idx >= 0:
+            self.precision_box.setCurrentIndex(idx)
+        precision_row.addWidget(self.precision_box, 1)
+        self.apply_precision = QPushButton("Apply && Rebuild", self)
+        self.apply_precision.setToolTip("Saves the chosen state precision for this profile and rebuilds the RWKV state cache.")
+        self.apply_precision.setEnabled(False)
+        self.apply_precision.clicked.connect(self.save_precision)
+        precision_row.addWidget(self.apply_precision)
+        self.precision_box.currentIndexChanged.connect(
+            lambda _i: self.apply_precision.setEnabled(self.precision_box.currentData() != self._current_precision)
+        )
+        layout.addLayout(precision_row)
+
+        per_device = QLabel(
+            "<small>Model size and state precision are per-device settings and do not sync over AnkiWeb.</small>"
+        )
+        per_device.setWordWrap(True)
+        layout.addWidget(per_device)
 
         self.restore_bar = QWidget(self)
         restore_layout = QHBoxLayout(self.restore_bar)
@@ -203,6 +239,27 @@ class Dialog(QDialog):
                 session.forget_saved_state()
             self.restart()
         self.accept()
+
+    def save_precision(self) -> None:
+        """Saves the chosen state precision to the profile and rebuilds state."""
+        chosen = self.precision_box.currentData()
+        if not isinstance(chosen, str) or chosen not in models.PRECISIONS:
+            return
+        profile = mw.pm.profile if getattr(mw, "pm", None) is not None else None
+        if profile is None:
+            return
+        config = mw.addonManager.getConfig(self.addon) or {}
+        models.write_profile(
+            profile,
+            model=models.model_for_profile(profile, config),
+            single_model=models.single_model_for_profile(profile),
+            precision=chosen,
+        )
+        mw.pm.save()
+        self._current_precision = chosen
+        self.apply_precision.setEnabled(False)
+        tooltip(f"RWKV state precision set to {chosen}; rebuilding state.")
+        self.rebuild()
 
     def calibrate(self) -> None:
         """Opens the calibration window, which works in the background, and

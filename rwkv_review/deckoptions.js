@@ -130,11 +130,15 @@ function rwkvReviewDeckOptions(init) {
         description:
             "Instant replaces FSRS and Curve for review selection; scheduled due dates are ignored.",
         minimum: "Minimum reviews per day",
+        minimumTabs: { preset: "Preset", deck: "This deck", today: "Today only" },
         minimumHelp:
             "If RWKV-Instant finds fewer reviews than this daily target, pull forward the "
             + "lowest-retrievability review cards from this deck and its subdecks until the "
             + "target is met. Reviews already completed today count toward the target. The "
-            + "normal maximum review limits and same-day repeat safeguards still apply.",
+            + "normal maximum review limits and same-day repeat safeguards still apply. "
+            + "Choose `This deck` to set a separate minimum or `Preset` to use the shared "
+            + "minimum. Choose `Today only` to change this deck's minimum until the next "
+            + "study day. Set it to 0 to disable the minimum.",
         subdecks: "Also honor subdeck minimums",
         subdecksHelp:
             "When studying this deck, also meet the minimum reviews set on its direct "
@@ -306,6 +310,10 @@ h2.rwkv-subheading { color: var(--fg-subtle); font-size: 0.875rem; font-weight: 
 .rwkv-note { color: var(--fg-subtle); font-size: 0.8125rem; line-height: 1.45; margin: 0.25rem 0 0.5rem; }
 .rwkv-check { display: block; line-height: inherit; margin: 0.125rem 0 0.25rem; }
 .rwkv-check input { margin-inline-end: 0.375rem; }
+.rwkv-min-tabs { display: inline-flex; gap: 0.25rem; margin-inline-end: 0.5rem; flex-wrap: wrap; }
+.rwkv-min-tab { background: transparent; border: 1px solid var(--border); border-radius: 0.375rem; color: var(--fg-subtle); cursor: pointer; font-size: 0.75rem; padding: 0.2rem 0.5rem; white-space: nowrap; }
+.rwkv-min-tab:hover { background: var(--canvas-elevated); color: var(--fg); }
+.rwkv-min-tab.active { background: color-mix(in srgb, var(--border-focus) 12%, var(--canvas-elevated)); border-color: var(--border-focus); color: var(--border-focus); }
 .rwkv-repeat-spacing { align-items: center; border: 0; display: flex; flex-wrap: wrap; font-size: 0.875rem; gap: 0.375rem; margin: 0.5rem 0; min-inline-size: 0; padding: 0; }
 .rwkv-repeat-value { --buttons-size: 14px; align-items: center; color: var(--fg-faint); display: inline-flex; gap: 0.125rem; }
 .rwkv-repeat-value:hover, .rwkv-repeat-value:focus-within { color: var(--fg-subtle); }
@@ -408,6 +416,9 @@ button.rwkv-revert.hide { display: none; }
         skipQueues: !!init.skipQueues,
         respectSubdecks: !!init.respectSubdecks,
         applyToSubdecks: false,
+        minimumDeckOverride: typeof init.minimumDeckOverride === "number" ? init.minimumDeckOverride : null,
+        minimumTodayOverride: typeof init.minimumTodayOverride === "number" ? init.minimumTodayOverride : null,
+        minimumTodayActive: !!init.minimumTodayActive,
         loadBalancer: init.loadBalancer !== false, // Anki's own: on unless turned off
         // the profile's: the model's size and "Use one model for RWKV"
         model: typeof models.model === "string" ? models.model : "sm72e25",
@@ -1663,6 +1674,26 @@ button.rwkv-revert.hide { display: none; }
         const heading = el("div", "rwkv-mode-heading");
         heading.append(el("h2", "", TEXT.instant), el("span", "rwkv-mode-badge", TEXT.badge), el("span", "rwkv-mode-subtitle", TEXT.subtitle));
         const description = el("p", "rwkv-description", TEXT.description);
+        let minimumTab = outside.minimumTodayActive ? "today" : outside.minimumDeckOverride !== null ? "deck" : "preset";
+        const minimumGet = () => {
+            if (minimumTab === "today") {
+                return outside.minimumTodayOverride ?? outside.minimumDeckOverride ?? count(MINIMUM, 0);
+            }
+            if (minimumTab === "deck") {
+                return outside.minimumDeckOverride ?? count(MINIMUM, 0);
+            }
+            return count(MINIMUM, 0);
+        };
+        const minimumSet = (v) => {
+            if (minimumTab === "today") {
+                outside.minimumTodayOverride = v;
+                putOutside("minimumTodayActive", true);
+            } else if (minimumTab === "deck") {
+                putOutside("minimumDeckOverride", v);
+            } else {
+                put(RWKV, MINIMUM, v, v === 0);
+            }
+        };
         const minimum = spinRow({
             id: "rwkv-minimum-reviews",
             title: TEXT.minimum,
@@ -1670,8 +1701,50 @@ button.rwkv-revert.hide { display: none; }
             min: 0,
             max: 9999,
             fallback: 0,
-            get: () => count(MINIMUM, 0),
-            set: (v) => put(RWKV, MINIMUM, v, v === 0),
+            get: minimumGet,
+            set: minimumSet,
+        });
+        const minTabsBar = el("div", "rwkv-min-tabs");
+        minTabsBar.setAttribute("role", "tablist");
+        const minTabButtons = {};
+        const selectMinTab = (tab) => {
+            if (tab === minimumTab) {
+                return;
+            }
+            const prevVal = minimumGet();
+            minimumTab = tab;
+            if (tab === "preset") {
+                outside.minimumDeckOverride = null;
+                putOutside("minimumTodayActive", false);
+            } else if (tab === "deck") {
+                outside.minimumDeckOverride = outside.minimumDeckOverride ?? prevVal;
+                putOutside("minimumTodayActive", false);
+            } else {
+                outside.minimumTodayOverride = outside.minimumTodayOverride ?? prevVal;
+                putOutside("minimumTodayActive", true);
+            }
+        };
+        for (const key of ["preset", "deck", "today"]) {
+            const btn = el("button", "rwkv-min-tab", TEXT.minimumTabs[key]);
+            btn.type = "button";
+            btn.setAttribute("role", "tab");
+            btn.dataset.rwkvMinTab = key;
+            btn.addEventListener("click", () => selectMinTab(key));
+            minTabsBar.append(btn);
+            minTabButtons[key] = btn;
+        }
+        const minInputBox = minimum.querySelector(".config-input");
+        if (minInputBox) {
+            minInputBox.prepend(minTabsBar);
+        } else {
+            minimum.append(minTabsBar);
+        }
+        controls.push(() => {
+            for (const key of ["preset", "deck", "today"]) {
+                const active = minimumTab === key;
+                minTabButtons[key].classList.toggle("active", active);
+                minTabButtons[key].setAttribute("aria-selected", active ? "true" : "false");
+            }
         });
         const subdecks = switchRow({
             id: "rwkv-respect-subdeck-minimums",

@@ -92,10 +92,28 @@ def register() -> Any:
 
 
 def _report(progress: Callable[..., None] | None) -> Callable[[str], None]:
-    """The fork's progress callback takes (label, value, maximum)."""
+    """The fork's progress callback takes (label, value, maximum). Parses
+    `X of Y` counts when present so callers get measured progress bars."""
     if progress is None:
         return lambda _text: None
-    return lambda text: progress(text, None, None)
+    import re
+
+    counts = re.compile(r"(\d[\d,]*)\s+of\s+(\d[\d,]*)")
+
+    def forward(text: str) -> None:
+        m = counts.search(text)
+        if m:
+            try:
+                cur = int(m.group(1).replace(",", ""))
+                tot = int(m.group(2).replace(",", ""))
+                if tot > 0:
+                    progress(text, min(cur, tot), tot)
+                    return
+            except ValueError:
+                pass
+        progress(text, None, None)
+
+    return forward
 
 
 def _context(mw: Any) -> tuple[Any, Any, str, str, str] | None:

@@ -22,6 +22,11 @@ PRESET_KEY = "jschoreels.rwkv"
 PRESET_FSRS_KEY = "jschoreels.fsrs"
 # a deck's own switch "Also honor subdeck minimums", kept in the deck
 DECK_SUBDECK_MINIMUMS_KEY = "jschoreels.rwkv.respect_subdeck_minimums"
+# per-deck and "Today only" RWKV-Instant minimum reviews per day (build 126)
+DECK_REVIEW_MINIMUM_KEY = "jschoreels.rwkv.minimum_reviews_per_day"
+DECK_REVIEW_MINIMUM_TODAY_KEY = "jschoreels.rwkv.minimum_reviews_today"
+# net review-limit increase added by Custom Study today (so it does not inflate the daily minimum)
+DECK_REVIEW_LIMIT_EXTENSION_KEY = "jschoreels.rwkv.review_limit_extension"
 
 # The preset's "Intraday learning/review order", kept by the fork's deck
 # options page under a key of its own (ts/routes/deck-options/display-order-settings.ts).
@@ -632,6 +637,146 @@ def write_same_day_limit(col: Any, conf_id: int, ignore: bool) -> None:
     _update_preset(col, conf)
 
 
+def deck_review_minimum(deck: Any) -> int | None:
+    """Per-deck override for RWKV-Instant minimum reviews per day (`0..=9999`),
+    or None if the deck inherits its preset's minimum."""
+    if not isinstance(deck, dict):
+        return None
+    raw = deck.get(DECK_REVIEW_MINIMUM_KEY)
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 9999:
+        return raw
+    return None
+
+
+def deck_review_minimum_today(deck: Any) -> tuple[int, int] | None:
+    """Stored `Today only` RWKV-Instant minimum `(limit, day)`, or None."""
+    if not isinstance(deck, dict):
+        return None
+    raw = deck.get(DECK_REVIEW_MINIMUM_TODAY_KEY)
+    if not isinstance(raw, dict):
+        return None
+    limit, day = raw.get("limit"), raw.get("today")
+    if (
+        isinstance(limit, int)
+        and not isinstance(limit, bool)
+        and 0 <= limit <= 9999
+        and isinstance(day, int)
+        and not isinstance(day, bool)
+        and day >= 0
+    ):
+        return limit, day
+    return None
+
+
+def effective_review_minimum(deck: Any, preset: PresetSettings, today: int) -> int:
+    """Effective RWKV-Instant minimum reviews per day for `deck` on `today`:
+    Today only > This deck > Preset (0 if RWKV-Instant is off)."""
+    if not preset.enabled:
+        return 0
+    for_today = deck_review_minimum_today(deck)
+    if for_today is not None and for_today[1] == today:
+        return for_today[0]
+    own = deck_review_minimum(deck)
+    if own is not None:
+        return own
+    return preset.minimum_per_day
+
+
+def review_limit_extension(deck: Any, today: int) -> int:
+    """Net review-limit delta added via Custom Study on `today` (0 if none)."""
+    if not isinstance(deck, dict):
+        return 0
+    raw = deck.get(DECK_REVIEW_LIMIT_EXTENSION_KEY)
+    if not isinstance(raw, dict):
+        return 0
+    day, reviews = raw.get("day"), raw.get("reviews")
+    if (
+        isinstance(day, int)
+        and not isinstance(day, bool)
+        and day == today
+        and isinstance(reviews, int)
+        and not isinstance(reviews, bool)
+    ):
+        return reviews
+    return 0
+
+
+def record_review_limit_extension(col: Any, deck_id: int, delta: int) -> bool:
+    """Records a Custom Study review-limit delta on `deck_id` (and ancestors
+    when `applyAllParentLimits` is set) so RWKV-Instant's daily minimum still
+    counts the reviews already done today."""
+    if not delta:
+        return False
+    today = int(col.sched.today)
+    ids = [int(deck_id)]
+    if collection_settings(col).limits_from_top:
+        ids.extend(int(p["id"]) for p in col.decks.parents(deck_id))
+    changed = False
+    for did in ids:
+        deck = col.decks.get(did, default=False)
+        if not deck or deck.get("dyn"):
+            continue
+        prev = review_limit_extension(deck, today)
+        deck[DECK_REVIEW_LIMIT_EXTENSION_KEY] = {"day": today, "reviews": prev + int(delta)}
+        col.decks.save(deck)
+        changed = True
+    return changed
+
+
+def write_deck_review_minimum(
+    col: Any,
+    deck_id: int,
+    *,
+    deck_override: int | None,
+    today_override: int | None,
+    today_active: bool,
+) -> bool:
+    """Writes per-deck and `Today only` RWKV-Instant review minimums on `deck_id`,
+    matching upstream `update_day_limit` semantics. Returns True if changed."""
+    deck = col.decks.get(int(deck_id), default=False)
+    if not deck or deck.get("dyn"):
+        return False
+    today = int(col.sched.today)
+    before_deck = deck.get(DECK_REVIEW_MINIMUM_KEY)
+    before_today = deck.get(DECK_REVIEW_MINIMUM_TODAY_KEY)
+    changed = False
+
+    if deck_override is None:
+        if DECK_REVIEW_MINIMUM_KEY in deck:
+            deck.pop(DECK_REVIEW_MINIMUM_KEY, None)
+            changed = True
+    else:
+        val = max(0, min(9999, int(deck_override)))
+        if before_deck != val:
+            deck[DECK_REVIEW_MINIMUM_KEY] = val
+            changed = True
+
+    if today_active and today_override is not None:
+        new_today: dict[str, int] | None = {"limit": max(0, min(9999, int(today_override))), "today": today}
+    else:
+        stored = deck_review_minimum_today(deck)
+        if stored is not None:
+            stored_limit, stored_day = stored
+            if today == 0 or stored_day > today:
+                new_today = None
+            else:
+                new_today = {"limit": stored_limit, "today": min(stored_day, today - 1)}
+        else:
+            new_today = None
+
+    if new_today is None:
+        if DECK_REVIEW_MINIMUM_TODAY_KEY in deck:
+            deck.pop(DECK_REVIEW_MINIMUM_TODAY_KEY, None)
+            changed = True
+    elif before_today != new_today:
+        deck[DECK_REVIEW_MINIMUM_TODAY_KEY] = new_today
+        changed = True
+
+    if changed:
+        col.decks.save(deck)
+    return changed
+
+
 def write_subdeck_minimums(col: Any, deck_id: int, respect: bool, subdecks: bool = False) -> int:
     """A deck's "Also honor subdeck minimums"; with `subdecks` the same for
     every deck below it ("Apply this setting to all subdecks on save").
@@ -660,6 +805,9 @@ def deck_options_differ(
     respect_subdeck_minimums: bool,
     apply_to_subdecks: bool = False,
     load_balancer: bool | None = None,
+    review_minimum_deck: int | None = None,
+    review_minimum_today: int | None = None,
+    review_minimum_today_active: bool | None = None,
 ) -> bool:
     """Whether `write_deck_options` would write anything."""
     now = collection_settings(col)
@@ -669,6 +817,20 @@ def deck_options_differ(
         return True  # (written where it is not set: the fork reads that as off)
     if load_balancer is not None and bool(load_balancer) != load_balancer_enabled(col):
         return True
+    if review_minimum_today_active is not None:
+        deck = col.decks.get(int(deck_id), default=False)
+        if deck and not deck.get("dyn"):
+            today = int(col.sched.today)
+            want_deck = None if review_minimum_deck is None else max(0, min(9999, int(review_minimum_deck)))
+            if deck_review_minimum(deck) != want_deck:
+                return True
+            cur_today = deck_review_minimum_today(deck)
+            cur_active = cur_today is not None and cur_today[1] == today
+            if bool(review_minimum_today_active) != cur_active:
+                return True
+            if cur_active and review_minimum_today is not None and cur_today is not None:
+                if cur_today[0] != max(0, min(9999, int(review_minimum_today))):
+                    return True
     ids = col.decks.deck_and_child_ids(deck_id) if apply_to_subdecks else [deck_id]
     for did in ids:
         deck = col.decks.get(did, default=False)
@@ -686,12 +848,16 @@ def write_deck_options(
     respect_subdeck_minimums: bool,
     apply_to_subdecks: bool = False,
     load_balancer: bool | None = None,
+    review_minimum_deck: int | None = None,
+    review_minimum_today: int | None = None,
+    review_minimum_today_active: bool | None = None,
     step_before: int | None = None,
 ) -> Any:
     """What the deck options screen shows of the fork's settings that is not
     in a preset: the two collection-wide switches, Anki's load balancer
-    ("Enable load balancer" under Easy Days; None: as it is), and the deck's
-    "Also honor subdeck minimums". Called when the screen has saved.
+    ("Enable load balancer" under Easy Days; None: as it is), per-deck/today
+    RWKV-Instant review minimums, and the deck's "Also honor subdeck minimums".
+    Called when the screen has saved.
 
     `step_before`: Anki's undo position when the screen was opened. If the
     screen's own save made an undo step since, these changes join it, so that
@@ -704,6 +870,14 @@ def write_deck_options(
     if load_balancer is not None and bool(load_balancer) != load_balancer_enabled(col):
         # Anki's own call for it: the study queue is built again with or without the balancer
         col._backend.set_load_balancer_enabled(bool(load_balancer))
+    if review_minimum_today_active is not None:
+        write_deck_review_minimum(
+            col,
+            deck_id,
+            deck_override=review_minimum_deck,
+            today_override=review_minimum_today,
+            today_active=bool(review_minimum_today_active),
+        )
     write_subdeck_minimums(col, deck_id, respect_subdeck_minimums, apply_to_subdecks)
     try:
         changes = col.merge_undo_entries(target)

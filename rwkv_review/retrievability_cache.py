@@ -87,28 +87,27 @@ ON CONFLICT(revlog_id, sample_role, fold_index, source) DO UPDATE SET
 WHERE {table}.prediction IS NOT excluded.prediction
 """
 # the FSRS validation folds visible to the calibration graphs (`_active_fsrs_validation_fold_indices`)
+# Window function avoids repeated table scans when SQLite statistics are stale (build 127).
 _FSRS_FOLDS = f"""
-with latest as (
-  select revlog_id, max(updated_at) as updated_at
+with predictions as (
+  select revlog_id, sample_role, fold_index, updated_at,
+         max(updated_at) over (partition by revlog_id) as latest
   from {FSRS_TABLE}
-  where revlog_id <= ?
+  where revlog_id between 1 and ?
     and sample_role in ('final_fit', 'validation_fold', 'post_optimization')
-  group by revlog_id
 )
-select cache.revlog_id, cache.fold_index
-from {FSRS_TABLE} cache
-join latest
-  on latest.revlog_id = cache.revlog_id
- and latest.updated_at = cache.updated_at
-where cache.sample_role = 'validation_fold'
-order by cache.revlog_id
+select revlog_id, fold_index
+from predictions
+where updated_at = latest and sample_role = 'validation_fold' and fold_index >= 0
+order by revlog_id
 """
 # the RWKV test folds visible to them (`_rwkv_calibration_test_folds_match_fsrs`)
 _RWKV_FOLDS = f"""
-with latest as (
-  select revlog_id, max(updated_at) as updated_at
+with predictions as (
+  select revlog_id, sample_role, fold_index, updated_at,
+         max(updated_at) over (partition by revlog_id) as latest
   from {RWKV_TABLE}
-  where revlog_id <= ?
+  where revlog_id between 1 and ?
     and (
       sample_role in ('test_fold', 'post_optimization')
       or (
@@ -116,15 +115,11 @@ with latest as (
         and source in ('rwkv_calibration_train', 'rwkv_calibration_recompute')
       )
     )
-  group by revlog_id
 )
-select cache.revlog_id, cache.fold_index
-from {RWKV_TABLE} cache
-join latest
-  on latest.revlog_id = cache.revlog_id
- and latest.updated_at = cache.updated_at
-where cache.sample_role = 'test_fold'
-order by cache.revlog_id
+select revlog_id, fold_index
+from predictions
+where updated_at = latest and sample_role = 'test_fold' and fold_index >= 0
+order by revlog_id
 """
 
 
@@ -449,12 +444,19 @@ def available(col: Any, store: Store, state_dir: str, model: str, precision: str
     return store.rwkv_test_folds_match_fsrs(last)
 
 
-def write_rwkv(store: Store, reviews: Sequence[history.Review], predicted: Mapping[int, float]) -> int:
+def write_rwkv(
+    store: Store,
+    reviews: Sequence[history.Review],
+    predicted: Mapping[int, float],
+    progress: Callable[[str], None] = lambda _t: None,
+) -> int:
     """RWKV's replay predictions, in the roles FSRS's folds give them, and
     the rows of earlier runs that these replace pruned (the fork's recompute)."""
     ids = [r.id for r in reviews]
     last = ids[-1] if ids else 0
+    progress("Aligning RWKV calibration folds...")
     roles, folds = fold_role_maps(ids, store.fsrs_validation_folds(last))
+    progress("Saving RWKV calibration predictions...")
     rows = [(rid, predicted[rid], roles.get(rid, FINAL_FIT), folds.get(rid, -1)) for rid in ids if rid in predicted]
     stored = store.set_rwkv(rows, RWKV_RECOMPUTE)
     store.prune_rwkv(RWKV_RECOMPUTE, [(rid, roles.get(rid, FINAL_FIT), folds.get(rid, -1)) for rid in ids])
@@ -546,7 +548,7 @@ def recompute(
             progress(f"Recomputing RWKV calibration data: {done:,} of {len(reviews):,} reviews")
 
         predicted = predictions_before_each_review(list(reviews), history.deck_presets(col), model, precision, day0, work_dir, replayed, cancelled)
-    stored = write_rwkv(store, reviews, predicted)
+    stored = write_rwkv(store, reviews, predicted, progress=progress)
     write_epoch(state_dir, model, precision, day0, reviews)
     return {"rwkv_rows": stored, "reviews": len(reviews), "rwkv_seconds": time.time() - started}
 

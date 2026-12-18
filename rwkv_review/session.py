@@ -137,6 +137,7 @@ class Deck(NamedTuple):
     bury_interday: bool = False  # and "Bury interday learning siblings"
     new_left: int = 9999  # what the deck's new limit still allows today
     filtered: bool = False  # whether this deck is a filtered deck
+    minimum: int = 0  # effective RWKV-Instant daily minimum (Today only > This deck > Preset)
 
 
 _F32 = struct.Struct("f")
@@ -331,6 +332,7 @@ class Session:
         self.mix = [0, 0, 0, 0]  # deck, day, new cards answered, reviews answered: the fork's NewReviewMixProgress
         self._mix_log: list[int] = []
         self.refreshes = {"exact": 0, "background": 0, "candidates": 0, "single": 0, "quick": 0}
+        self._question_shown: dict[int, int] = {}  # card_id -> question start time in ms (build 126)
         # (I11) told the model's prediction before each answer taken in, as a
         # replay of the history records it: the answer's row of the stored
         # calibration data. None: answers are given without asking.
@@ -616,6 +618,15 @@ class Session:
 
     # ---- keeping in step with the review log -----------------------------
 
+    def note_question_shown(self, card_id: int, shown_ms: int) -> None:
+        """Records the reviewer's question start timestamp (ms) for `card_id` so
+        live recorded predictions use the true question-shown time even when
+        Anki's `maxTaken` cap shortens revlog duration (build 126)."""
+        with self._lock:
+            self._question_shown[int(card_id)] = int(shown_ms)
+            if len(self._question_shown) > 64:
+                self._question_shown.pop(next(iter(self._question_shown)))
+
     def sync(self) -> int:
         """Gives the engine the answers made since the last call. Returns how
         many. Answers that were undone are taken back (`_rollback`)."""
@@ -664,10 +675,30 @@ class Session:
             # one by one either way), and the prediction before each answer,
             # told when the engine has them in; nothing waits for that.
             given = list(fixed)
+            shown_overrides: dict[int, float | None] = {}
+            with self._lock:
+                shown_map = {r.card: self._question_shown.pop(r.card, None) for r in given}
+            for idx, r in enumerate(given):
+                shown_ms = shown_map.get(r.card)
+                if shown_ms is None:
+                    continue
+                est_ms = r.id - max(0, r.ms)
+                # Only re-query at exact question-shown time when `maxTaken` capped revlog duration
+                if 0 < shown_ms < r.id and abs(shown_ms - est_ms) > 1000:
+                    try:
+                        q_res = self.engine.query([r.card], shown_ms)
+                        if r.card in q_res:
+                            shown_overrides[idx] = q_res[r.card]
+                    except Exception:
+                        pass
 
             def told(answered: Any) -> None:
                 try:
-                    recorder(given, list(answered.p_recall or [None] * len(given)))
+                    probs = list(answered.p_recall or [None] * len(given))
+                    for idx, val in shown_overrides.items():
+                        if idx < len(probs):
+                            probs[idx] = val
+                    recorder(given, probs)
                 except Exception as err:  # a missing row only costs a recompute
                     self.last_error = f"recording an answer's prediction: {err}"
 
@@ -999,12 +1030,13 @@ class Session:
         name = deck["name"]
         parent = ids.get(name.rsplit("::", 1)[0]) if "::" in name else None
         day, done = deck.get("revToday", [today, 0])
-        done = int(done) if day == today else 0
+        raw_done = int(done) if day == today else 0
+        done_for_min = max(0, raw_done + (settings.review_limit_extension(deck, today) if day == today else 0))
         new_day, new_done = deck.get("newToday", [today, 0])
         studied_new = int(new_done) if new_day == today else 0
         new_done = studied_new if count_new else 0
         if deck.get("dyn"):
-            return Deck(name, parent, _OFF, 0.9, 1 << 30, done, False, False, False, 9999, True), studied_new
+            return Deck(name, parent, _OFF, 0.9, 1 << 30, done_for_min, False, False, False, 9999, True, 0), studied_new
         conf = presets.get(int(deck.get("conf", 1))) or presets.get(1) or {}
         conf_id = int(conf.get("id", 1))
         if conf_id not in parsed:
@@ -1024,7 +1056,7 @@ class Session:
         if limit is None:
             limit = conf.get("rev", {}).get("perDay", 200)
         limit = int(limit) - new_done  # (less the new cards that count against it)
-        rev_rem = max(0, limit - done)
+        rev_rem = max(0, limit - raw_done)
         new_limit = None
         new_for_today = deck.get("newLimitToday")
         if new_for_today and new_for_today.get("today") == today:
@@ -1035,12 +1067,13 @@ class Session:
             new_limit = conf.get("new", {}).get("perDay", 20)
         new_rem = int(new_limit) - studied_new
         if count_new:
-            new_rem = min(new_rem, limit - done)
+            new_rem = min(new_rem, limit - raw_done)
         new_rem = max(0, new_rem)
         respect = bool(deck.get(settings.DECK_SUBDECK_MINIMUMS_KEY, False))
         bury_reviews = bool(conf.get("rev", {}).get("bury", False))
         bury_interday = bool(conf.get("buryInterdayLearning", False))
-        return Deck(name, parent, parsed[conf_id], target, rev_rem, done, respect, bury_reviews, bury_interday, new_rem, False), studied_new
+        minimum = settings.effective_review_minimum(deck, parsed[conf_id], today)
+        return Deck(name, parent, parsed[conf_id], target, rev_rem, done_for_min, respect, bury_reviews, bury_interday, new_rem, False, minimum), studied_new
 
     def waiting_in_filtered_decks(self) -> dict[int, int]:
         """How many cards of each deck wait in a filtered deck's review or
@@ -1610,7 +1643,7 @@ class Session:
                                 and parent_obj.respect
                             )
                         if min_enabled and d_obj is not None and not n.filtered and d_obj.preset.enabled:
-                            min_floor[did] = max(0, d_obj.preset.minimum_per_day - d_obj.done)
+                            min_floor[did] = max(0, d_obj.minimum - d_obj.done)
                         else:
                             min_floor[did] = 0
 
@@ -1885,9 +1918,9 @@ class Session:
                 return None
             rules = root.preset
             burying = any(decks[did].bury_reviews or decks[did].bury_interday for did in deck_ids if did in decks)
-            wants_min = (root.preset.minimum_per_day - root.done) > 0 or (
+            wants_min = (root.minimum - root.done) > 0 or (
                 root.respect
-                and any(decks[did].preset.enabled and decks[did].preset.minimum_per_day > decks[did].done for did in deck_ids if did in decks)
+                and any(decks[did].preset.enabled and decks[did].minimum > decks[did].done for did in deck_ids if did in decks)
             )
             if burying or wants_min or started - self.scores_at > float(self.config["full_refresh_max_age_secs"]) or self._after_rollback:
                 self._pick(deck_id, deck_ids)
@@ -2076,7 +2109,7 @@ class Session:
         while stack:
             did = stack.pop()
             deck = decks[did]
-            floor[did] = max(0, deck.preset.minimum_per_day - deck.done) if deck.preset.enabled else 0
+            floor[did] = max(0, deck.minimum - deck.done) if deck.preset.enabled else 0
             if deck.preset.enabled and deck.respect:
                 for child in below.get(did, ()):
                     depth[child] = depth[did] + 1
