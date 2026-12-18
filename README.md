@@ -1,6 +1,6 @@
 # Prebuilt Engines & Model Weights
 
-Prebuilt `rwkv-sim` binaries and RWKV model weights from [JSchoreels/anki](https://github.com/JSchoreels/anki) (`26.11b1+fsrs7.build.124`, pinned in `engine/CORE_COMMIT` on `main`), used by CI tests and `package.sh`.
+Prebuilt `rwkv-sim` binaries and RWKV model weights from [JSchoreels/anki](https://github.com/JSchoreels/anki) (`26.11b1+fsrs7.build.127`, pinned in `engine/CORE_COMMIT` on `main`), used by CI tests and `package.sh`.
 
 See [WEIGHTS-NOTICE.md](WEIGHTS-NOTICE.md) for terms governing the trained model weights.
 
