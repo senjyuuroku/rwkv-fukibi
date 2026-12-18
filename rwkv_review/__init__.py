@@ -63,9 +63,12 @@ if mw is not None:
     from aqt.qt import QAction, QTimer
     from aqt.utils import tooltip
 
-    from . import calibration_window, cardinfo, deckoptions, first_run, fsrs_api, limits, models, patch, pending, preferences, prompts, reschedule, retrievability_cache, reviewer, scheduler_api, searches, settings, stats_graph
+    from . import calibration_window, cardinfo, dashboard, deckoptions, first_run, fsrs_api, limits, models, patch, pending, preferences, prompts, reschedule, retrievability_cache, reviewer, scheduler_api, searches, settings, stats_graph, status
     from .engine import WASM, engine_available, engine_mode
     from .session import Declined, Session, forget_saved_state
+
+    _status_monitor: Any = None
+    _dashboard: Any = None
 
     _session: Session | None = None  # the one in use
     _pending: Session | None = None  # one that is still starting
@@ -142,6 +145,7 @@ if mw is not None:
         kind, precision, beside = models.for_session(mw.col, mw.pm.profile, config)
         session = Session(mw.col, _state_dir(), {**config, "model": kind, "precision": precision, "instant_model": beside})
         _pending = session
+        _notify_status()
         wants = {"calibration": False}
         if build == "ask":
             tooltip(prompts.LOADING)
@@ -165,6 +169,7 @@ if mw is not None:
                 if wanted:
                     _declined = True
                     _redraw_counts()  # Anki's own numbers, no longer "…"
+                    _notify_status()
                 return
             except Exception as err:
                 session.close(save=False)
@@ -172,6 +177,7 @@ if mw is not None:
                     _failed = True
                     tooltip(f"{prompts.NOT_RECOVERED if build == 'recover' else prompts.NOT_BUILT} ({err})", period=8000)
                     _redraw_counts()
+                    _notify_status()
                 return
             if not wanted or mw.col is None:
                 session.close(save=False)
@@ -182,6 +188,7 @@ if mw is not None:
                 session.recorder = _recorder.for_session(session)  # (I11) each answer's prediction, stored
             _session = session
             _in_use_since = time.monotonic()
+            _notify_status()
             session.on_full_pass = lambda: mw.taskman.run_on_main(lambda: _full_pass_done(session))
             patch.state.curve_told = False  # (RWKV-Curve has its model again)
             tooltip(prompts.RECOVERED if build == "recover" else prompts.READY)
@@ -248,6 +255,19 @@ if mw is not None:
     def _progress_told(session: Session, done: int, total: int) -> None:
         if _progress is not None and _progress[0] is session:
             _progress[1].told(done, total)
+        label = f"Replaying review history: {done:,} of {total:,}" if total else f"Replaying review history: {done:,}"
+        if _status_monitor is not None:
+            _status_monitor.on_progress(label, done, total)
+        if _dashboard is not None:
+            _dashboard.progress(label, done, total)
+
+    def _notify_status(config_changed: bool = False) -> None:
+        if _status_monitor is None:
+            return
+        if config_changed:
+            _status_monitor.refresh_config()
+        else:
+            _status_monitor.request_refresh()
 
     def _close_progress(session: Session | None) -> None:
         global _progress
@@ -399,6 +419,7 @@ if mw is not None:
                 session.close()
         finally:
             _hold = held
+        _notify_status()
 
     def _open_store() -> None:
         """(I11) The stored predictions beside the collection, attached to
@@ -465,6 +486,7 @@ if mw is not None:
         if _session is not None:
             _session.settings_changed()
         _redraw_counts()
+        _notify_status(config_changed=True)
 
     def _restart(*_args: Any) -> None:
         """Asked for by the user ("Start again", the add-on's configuration saved)."""
@@ -595,6 +617,7 @@ if mw is not None:
                 _start()
                 return
             tooltip(f"RWKV review order stopped ({status}). Anki's own order applies. Tools → RWKV review order… starts it again.", period=8000)
+            _notify_status()
 
         mw.taskman.run_on_main(told)
 
@@ -742,6 +765,26 @@ if mw is not None:
         Dialog(lambda: _session, _restart, __name__, _build_cache, _presets_changed, _state_dir).exec()
 
     patch.install(lambda: _session)
+    patch.install_congrats_gui(lambda: _session)
+    _status_monitor = status.make_monitor(
+        mw,
+        get_folder=lambda: _state_dir() if mw.pm is not None and getattr(mw.pm, "name", None) else None,
+        is_enabled=lambda: bool(_config().get("enabled", True)) and _in_use(),
+        is_loading=lambda: _pending is not None,
+        is_failed=lambda: _failed,
+        is_declined=lambda: _declined,
+        get_session=lambda: _session,
+    )
+    _dashboard = dashboard.RwkvDashboard(
+        mw,
+        _status_monitor,
+        addon=__name__,
+        get_session=lambda: _session,
+        get_store=lambda: _store,
+        get_config=_config,
+        get_model_now=_model_now,
+        build_cache=_build_cache,
+    )
     cardinfo.install(lambda: _session, lambda: _pending is not None, _default_on)
     searches.install(lambda: _session, lambda: _pending, _default_on)
     searches.install_gui(mw, _build_state_then)
