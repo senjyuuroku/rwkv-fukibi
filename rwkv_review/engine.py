@@ -884,7 +884,7 @@ class Engine:
             self._send(chunk, mark=True)
         return count
 
-    def query(self, cards: list[int], now_ms: int, timeout: float = 60.0) -> dict[int, float]:
+    def query(self, cards: Sequence[int | dict[str, Any]], now_ms: int, timeout: float = 60.0) -> dict[int, float]:
         """The recall predicted now for cards that have a review."""
         if not cards:
             return {}

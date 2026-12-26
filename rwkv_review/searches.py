@@ -538,6 +538,21 @@ def _parents(col: Any) -> dict[int, int | None]:
     return {int(row.id): ids.get(row.name.rsplit("::", 1)[0]) if "::" in row.name else None for row in rows}
 
 
+def _review_step_due(ctype: int, odid: int, left: int, data: str | None, answered: int | None, now: int) -> bool | None:
+    """Whether a preset learning/relearning step stored in `queue = 2` is due
+    now (`rslib/src/scheduler/rwkv.rs`, `review_step_due`), or None when
+    recall governs the card."""
+    if ctype not in (1, 3) or odid != 0 or (left % 1000) <= 0 or answered is None or not data or "review_step_secs" not in data:
+        return None
+    try:
+        secs = json.loads(data).get("review_step_secs")
+    except ValueError:
+        return None
+    if not isinstance(secs, (int, float)) or isinstance(secs, bool) or secs < 0:
+        return None
+    return (answered + int(secs)) <= now
+
+
 def _last_review_secs(col: Any, rows: list[tuple], known_ms: dict[int, int] | None = None) -> dict[int, int]:
     """When each card was last answered: the time Anki keeps in the card,
     else the session's known last answer time, else the review log's last
@@ -641,20 +656,20 @@ def score(col: Any, session: Any, candidates: Callable[[], set[int] | None], nee
     wanted = candidates()
     if wanted is not None and not wanted:
         return empty
-    queues = "(type = 2 and queue in (2, -1)) or (type in (1, 3) and queue in (1, 3))" + (" or (type = 0 and queue = 0)" if need.include_new else "")
+    queues = "(type = 2 and queue in (2, -1)) or (type in (1, 3) and queue in (1, 2, 3))" + (" or (type = 0 and queue = 0)" if need.include_new else "")
     needs_data = bool(need.terms & {DUE, CURVE_DUE, PLAIN_DUE})
-    cols = "id, nid, type, queue, case when odid != 0 then odid else did end" + (", data" if needs_data else "")
+    cols = "id, nid, type, queue, case when odid != 0 then odid else did end" + (", data, left, odid" if needs_data else "")
     rows = []
     if wanted is not None and len(wanted) <= 5000:
         id_list = ",".join(str(int(c)) for c in wanted)
         sql = f"select {cols} from cards where id in ({id_list}) and ({queues})"
         for row in col.db.all(sql):
             if row[4] in active:
-                rows.append(row if needs_data else (*row, None))
+                rows.append(row if needs_data else (*row, None, 0, 0))
     else:
         for row in col.db.all(f"select {cols} from cards where {queues}"):
             if row[4] in active and (wanted is None or row[0] in wanted):
-                rows.append(row if needs_data else (*row, None))
+                rows.append(row if needs_data else (*row, None, 0, 0))
     if not rows:
         return empty
 
@@ -663,7 +678,7 @@ def score(col: Any, session: Any, candidates: Callable[[], set[int] | None], nee
     grade_order = {home: settings.enforce_grade_order(conf_of[home]) for home in active & curve_on}
 
     def spec(row: tuple) -> dict[str, Any]:
-        cid, nid, ctype, _queue, home, _data = row
+        cid, nid, ctype, _queue, home, _data, _left, _odid = row
         return {"card": cid, "note": nid, "deck": home, "preset": preset_of[home], "state": _STATES[ctype]}
 
     instant: dict[int, float] = {}
@@ -704,32 +719,35 @@ def score(col: Any, session: Any, candidates: Callable[[], set[int] | None], nee
     matches = Matches({INSTANT: instant, CURVE: curve_scores}, {DUE: set(), CURVE_DUE: set(), INSTANT_PRESET: set()})
     if not need.terms & {DUE, CURVE_DUE, PLAIN_DUE}:
         return matches
-    in_review = [row for row in rows if row[2] == 2 and row[3] == 2]
+    in_review = [row for row in rows if row[2] in (1, 2, 3) and row[3] == 2]
     last = _last_review_secs(col, [(row[0], row[5]) for row in in_review if row[0] in instant or row[0] in intervals], known_ms=session.last_answer)
     day_cutoff = int(col.sched.day_cutoff)
     if CURVE_DUE in need.terms:
         for row in in_review:
             cid = row[0]
-            if cid in intervals and cid in last and row[4] in curve_on:
+            if row[2] == 2 and cid in intervals and cid in last and row[4] in curve_on:
                 # whole days from the last answer to the end of today (the fork's `current_elapsed_days`)
                 if max(0, day_cutoff - last[cid]) // 86_400 >= intervals[cid]:
                     matches.due[CURVE_DUE].add(cid)
     if DUE in need.terms or PLAIN_DUE in need.terms:
-        # the fork's `rwkv_review_score_eligibility`: at or below the target,
-        # not answered today unless same-day reviews are allowed, and past the
-        # repeat spacing (other answers in the card's deck, seconds)
+        # the fork's `rwkv_review_score_eligibility`: at or below the target
+        # (or a preset step timer in queue = 2), not answered today unless
+        # same-day reviews are allowed, and past the repeat spacing
         start_of_day = day_cutoff - 86_400
         now = now_ms // 1000
         due = []
         for row in in_review:
-            cid, home = row[0], row[4]
+            cid, ctype, home, data, left, odid = row[0], row[2], row[4], row[5], row[6], row[7]
             deck = decks[home]
             if cid not in instant or not deck.preset.enabled:
                 continue
             matches.due[INSTANT_PRESET].add(cid)
-            if instant[cid] > f32(deck.target):
-                continue
             answered = last.get(cid)
+            step_due = _review_step_due(ctype, odid, left, data, answered, now)
+            if step_due is False:
+                continue
+            if step_due is None and instant[cid] > f32(deck.target):
+                continue
             if answered is not None and answered >= start_of_day and not options.same_day:
                 continue
             if answered is not None and max(0, now - answered) < deck.preset.min_seconds:

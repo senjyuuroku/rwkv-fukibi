@@ -123,6 +123,40 @@ class Card(NamedTuple):
     tie: int = 0  # Anki's tie-break among equal cards: fnvhash(id, mod)
     difficulty: float | None = None  # FSRS difficulty, which Anki sorts by where it says "ease"
     target_f32: float = 0.9  # max(_f32(target), _SMALLEST_TARGET), precomputed for ORDER_OVERDUENESS
+    ctype: int = 2  # 1 learning, 2 review, 3 relearning (fork puts steps in queue = 2)
+    step_secs: int | None = None  # preset step delay in queue = 2 when left % 1000 > 0 and not filtered
+    step_lrt: int | None = None  # data["lrt"] (epoch secs) for review_step_due_at
+
+
+_QUERY_STATES = {1: "learning", 3: "relearning"}
+
+
+def _parse_review_step(data: str | None) -> tuple[int | None, int | None]:
+    """Extracts `(review_step_secs, lrt)` from `cards.data` for a learning or
+    relearning card in `queue = 2` with preset steps remaining."""
+    if not data or "review_step_secs" not in data:
+        return None, None
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return None, None
+    secs = parsed.get("review_step_secs")
+    if not isinstance(secs, (int, float)) or isinstance(secs, bool) or secs < 0:
+        return None, None
+    lrt = parsed.get("lrt")
+    lrt_val = int(lrt) if isinstance(lrt, (int, float)) and not isinstance(lrt, bool) and lrt > 0 else None
+    return int(secs), lrt_val
+
+
+def _review_step_due(card: Card, last_ms: int | None, now_s: int) -> bool | None:
+    """Whether a preset step stored in `queue = 2` is due now (`rslib/src/scheduler/rwkv.rs`,
+    `review_step_due`), or None when recall governs the card."""
+    if card.step_secs is None:
+        return None
+    lrt = card.step_lrt if card.step_lrt is not None else (last_ms // 1000 if last_ms is not None else None)
+    if lrt is None:
+        return None
+    return (lrt + card.step_secs) <= now_s
 
 
 class Deck(NamedTuple):
@@ -938,12 +972,15 @@ class Session:
 
     _CANDIDATES = (
         "select id, did, case when odid != 0 then odid else did end, due, ivl, factor, nid, ord, "
-        "fnvhash(id, mod), extract_fsrs_variable(data, 'd') from cards where type = 2 and queue = 2"
+        "fnvhash(id, mod), extract_fsrs_variable(data, 'd'), type, "
+        "case when type in (1, 3) and odid = 0 and left % 1000 > 0 then data end "
+        "from cards where queue = 2 and type in (1, 2, 3)"
     )
 
     @staticmethod
     def _card(row: Any, deck: Deck) -> Card:
-        did, home, due, ivl, factor, nid, ord_, tie, difficulty = row
+        did, home, due, ivl, factor, nid, ord_, tie, difficulty, ctype, step_data = row
+        step_secs, step_lrt = _parse_review_step(step_data)
         return Card(
             did,
             deck.target,
@@ -958,7 +995,18 @@ class Session:
             tie,
             difficulty,
             max(_f32(deck.target), _SMALLEST_TARGET),
+            int(ctype),
+            step_secs,
+            step_lrt,
         )
+
+    def _query_item(self, cid: int) -> int | dict[str, Any]:
+        """Bare id for regular review cards (fast path); explicit state for
+        learning/relearning cards the fork keeps in `queue = 2`."""
+        card = self.cards.get(cid)
+        if card is not None and card.ctype in _QUERY_STATES:
+            return {"card": cid, "state": _QUERY_STATES[card.ctype]}
+        return cid
 
     # The decks and presets as stored, row for row: a deck's dictionary (and
     # so its entry below) is made from its row alone, a preset's likewise.
@@ -1238,15 +1286,16 @@ class Session:
             started = time.time()
             with self._lock:
                 cards = selector() if selector is not None else [cid for cid, card in self.cards.items() if card.on]
+                query_items = [self._query_item(cid) for cid in cards]
                 self._answered_in_pass = set()
             fresh: dict[int, float] = {}
-            for index in range(0, len(cards), size):
+            for index in range(0, len(query_items), size):
                 while self._foreground.is_set():  # a pick is waiting for the engine
                     time.sleep(0.002)
                 if self._pass_cancel.is_set() or engine is None:
                     return False
                 try:
-                    fresh.update(engine.query(cards[index : index + size], int(time.time() * 1000)))
+                    fresh.update(engine.query(query_items[index : index + size], int(time.time() * 1000)))
                 except EngineError:
                     return False
             with self._lock:
@@ -1367,11 +1416,12 @@ class Session:
         assert self.engine is not None
         with self._lock:
             chosen = [cid for cid in dict.fromkeys(chosen) if cid in self.cards and self.cards[cid].on]
+            query_items = [self._query_item(cid) for cid in chosen]
         if not chosen:
             return
         self._foreground.set()
         try:
-            fresh = self.engine.query(chosen, int(time.time() * 1000))
+            fresh = self.engine.query(query_items, int(time.time() * 1000))
         finally:
             self._foreground.clear()
         with self._lock:
@@ -1480,6 +1530,7 @@ class Session:
             col_settings = self.collection_settings()
             today = self.col.sched.today
             now_ms = int(time.time() * 1000)
+            now_s = now_ms // 1000
             day_start_ms = (self.col.sched.day_cutoff - 86_400) * 1000
             cap_new_to_review = not col_settings.new_ignore_review_limit
             same_day = col_settings.same_day
@@ -1567,7 +1618,9 @@ class Session:
                         same_day_exempt = reviewed_today and card.free_same_day
                         not_finite = p != p
                         blocked_same_day = reviewed_today and not same_day
-                        if not_finite or p > card.target or blocked_same_day:
+                        step_due = _review_step_due(card, last, now_s)
+                        not_due = (not step_due) if step_due is not None else (p > card.target)
+                        if not_finite or not_due or blocked_same_day:
                             if fsrs_due:
                                 d_rev -= 1
                                 if same_day_exempt:
@@ -1664,6 +1717,8 @@ class Session:
                                 if p is None or p != p or p <= card.target:
                                     continue
                                 last = last_of(cid)
+                                if _review_step_due(card, last, now_s) is not None:
+                                    continue
                                 reviewed_today = last is not None and last >= day_start_ms
                                 if (reviewed_today and card.free_same_day) or (reviewed_today and not same_day):
                                     continue
@@ -1800,17 +1855,22 @@ class Session:
             return uncapped_by_deck
 
     def due(self, deck_ids: list[int] | None = None) -> list[tuple[float, int]]:
-        """(predicted recall, card) of the cards at or below their target,
-        lowest first: of these decks, or of the decks being studied."""
+        """(predicted recall, card) of the cards at or below their target
+        (or whose preset step timer in `queue = 2` is due), lowest first:
+        of these decks, or of the decks being studied."""
+        now_s = int(time.time())
         with self._lock:
             scope = frozenset(deck_ids) if deck_ids is not None else self.scope
-            scores, by_deck = self.scores, self._by_deck()
-            return sorted(
-                (scores[cid], cid)
-                for did in scope
-                for cid, card in by_deck.get(did, {}).items()
-                if card.on and cid in scores and scores[cid] <= card.target
-            )
+            scores, last_of, by_deck = self.scores, self.last_answer.get, self._by_deck()
+            out = []
+            for did in scope:
+                for cid, card in by_deck.get(did, {}).items():
+                    if not card.on or cid not in scores:
+                        continue
+                    step_due = _review_step_due(card, last_of(cid), now_s)
+                    if step_due is True or (step_due is None and scores[cid] <= card.target):
+                        out.append((scores[cid], cid))
+            return sorted(out)
 
     def within_limits(self, own: dict[int, int], root: int | None = None) -> dict[int, int]:
         """Review counts per deck, subdecks included, as Anki's limits allow:
@@ -1926,6 +1986,7 @@ class Session:
                 self._pick(deck_id, deck_ids)
                 return self.due_uncapped if self.active else None
             col_settings = self.collection_settings()
+            now_s = int(started)
             now_ms = int(started * 1000)
             today = self.col.sched.today
             day_start_ms = (self.col.sched.day_cutoff - 86_400) * 1000
@@ -1957,7 +2018,8 @@ class Session:
                                 continue
                             if last >= day_start_ms and not same_day:
                                 continue
-                        if p <= card.target:
+                        step_due = _review_step_due(card, last, now_s)
+                        if step_due is True or (step_due is None and p <= card.target):
                             count += 1
                 again = self.cards.get(self.undone) if self.undone is not None else None
                 if again is not None and again.on and again.deck in scope:
@@ -2065,6 +2127,7 @@ class Session:
         root = decks[deck_id]
         scope = self.scope
         col_settings = self.collection_settings()
+        now_s = int(started)
         now_ms = int(started * 1000)
         today = self.col.sched.today
         day_start_ms = (self.col.sched.day_cutoff - 86_400) * 1000
@@ -2193,7 +2256,10 @@ class Session:
                                 any_unlimited = True
                         else:
                             unlimited = False
-                    if p > card.target:
+                    step_due = _review_step_due(card, last, now_s)
+                    if step_due is False:
+                        continue
+                    if step_due is None and p > card.target:
                         if wants_more and not unlimited:
                             spare((p, cid))
                         continue

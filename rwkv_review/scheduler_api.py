@@ -295,7 +295,7 @@ def project(session: Any, search: str, offsets: Sequence[int | None], cancel_eve
     conf_of = {int(deck["id"]): configs.get(int(deck.get("conf", 1))) or configs.get(1) or {} for deck in col.decks.all() if not deck.get("dyn")}
     active = {did for did, deck in decks.items() if did in conf_of and (deck.preset.enabled or settings.curve_enabled(conf_of[did]))}
     include_new = searches.includes_new(search)
-    queues = "(type = 2 and queue = 2) or (type in (1, 3) and queue in (1, 3))" + (" or (type = 0 and queue = 0)" if include_new else "")
+    queues = "(type = 2 and queue = 2) or (type in (1, 3) and queue in (1, 2, 3))" + (" or (type = 0 and queue = 0)" if include_new else "")
     if len(found) <= 5000:
         if not found:
             rows = []

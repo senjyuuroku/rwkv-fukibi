@@ -344,7 +344,7 @@ def inputs(col: Any, search: str, *, include_new: bool, comparison: bool = False
     next_day_at = int(col.sched.day_cutoff)
     configs = {int(conf["id"]): conf for conf in col.decks.all_config()}
     decks = {int(deck["id"]): deck for deck in col.decks.all()}
-    queues = "(type = 2 and queue = 2)" + (" or (type = 0 and queue = 0)" if include_new else "")
+    queues = "(type in (1, 2, 3) and queue = 2)" + (" or (type = 0 and queue = 0)" if include_new else "")
     cols = "id, nid, did, odid, type, queue, due, odue, ivl, factor, reps, lapses, data"
     if search and len(found) <= 5000:
         if not found:
@@ -354,7 +354,7 @@ def inputs(col: Any, search: str, *, include_new: bool, comparison: bool = False
             rows = col.db.all(f"select {cols} from cards where id in ({id_list}) and ({queues}) order by id")
     else:
         rows = [row for row in col.db.all(f"select {cols} from cards where {queues} order by id") if row[0] in found]
-    last = searches._last_review_secs(col, [(row[0], row[12]) for row in rows if row[4] == 2])
+    last = searches._last_review_secs(col, [(row[0], row[12]) for row in rows if row[4] != 0])
     grouped: dict[int, list[Input]] = {}
     for cid, nid, did, odid, ctype, queue, due, odue, ivl, factor, reps, lapses, data in rows:
         home = int(odid or did)
@@ -382,7 +382,7 @@ def inputs(col: Any, search: str, *, include_new: bool, comparison: bool = False
             "note": nid,
             "deck": home,
             "preset": int(conf.get("id", 1)),
-            "state": "new" if ctype == 0 else "review",
+            "state": "new" if ctype == 0 else ("learning" if ctype == 1 else "relearning" if ctype == 3 else "review"),
             "day": today,
             "elapsed_days": elapsed_days,
             "elapsed_seconds": elapsed_seconds,

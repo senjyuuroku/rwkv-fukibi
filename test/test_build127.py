@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(common.assemble(WORK)))
 from anki.collection import Collection  # noqa: E402
 from anki.scheduler_pb2 import CongratsInfoResponse, CustomStudyRequest  # noqa: E402
 
-from rwkv_review import diagnostics, metrics, patch, retrievability_cache, scheduler_api, settings, status  # noqa: E402
+from rwkv_review import diagnostics, metrics, patch, retrievability_cache, scheduler_api, searches, settings, status, workload  # noqa: E402
 from rwkv_review.session import Session  # noqa: E402
 
 checks = 0
@@ -225,6 +225,197 @@ def test_status_helpers() -> None:
     check(len(files) >= 2 and all(f["size"] == 2 for f in files[:2]), f"state_files lists sizes ({files})")
 
 
+def test_review_queue_learning_and_relearning_steps(col_path: str) -> None:
+    """Issue #1: learning/relearning cards the fork keeps in queue = 2 (type 1/3),
+    both without preset steps (recall-governed) and with preset steps (`review_step_secs`)."""
+    import json
+
+    work = os.path.join(WORK, "rev-steps.anki2")
+    shutil.copy(col_path, work)
+    col = Collection(work)
+    session = None
+    try:
+        alpha = col.decks.id("Alpha")
+        conf = col.decks.config_dict_for_deck_id(alpha)
+        conf["reviewOrder"] = settings.ORDER_RECALL_UP
+        col.decks.save(conf)
+        settings.write_preset(
+            col,
+            conf["id"],
+            enabled=True,
+            curve=True,
+            min_other_answers=0,
+            min_seconds=0,
+            minimum_per_day=0,
+        )
+        col.set_config("fsrs", True)
+        col.set_config("fsrsLearningQueuesDisabled", True)
+        col.decks.select(alpha)
+
+        # Pick 5 existing reviewed cards in Alpha so the real engine has history for each.
+        cids = col.db.list(
+            "select id from cards where did = ? and type = 2 and queue = 2 order by id limit 5",
+            alpha,
+        )
+        check(len(cids) == 5, f"expected 5 reviewed cards in Alpha, got {len(cids)}")
+        # Suspend the rest of Alpha (and any subdecks) so counts are exact and deterministic.
+        alpha_tree = ",".join(str(int(d)) for d in col.decks.deck_and_child_ids(alpha))
+        keep_sql = ",".join(str(c) for c in cids)
+        col.db.execute(f"update cards set queue = -1 where did in ({alpha_tree}) and id not in ({keep_sql})")
+
+        today = int(col.sched.today)
+        now_s = int(time.time())
+        c_normal, c_learn0, c_relearn0, c_step_future, c_step_past = cids
+
+        # c_normal: regular review card (type=2, queue=2)
+        col.db.execute("update cards set type = 2, queue = 2, left = 0, due = ? where id = ?", today, c_normal)
+        # c_learn0: fork learning step in review queue, no preset steps left (recall-governed)
+        col.db.execute(
+            "update cards set type = 1, queue = 2, left = 0, due = ?, ivl = 1 where id = ?",
+            today,
+            c_learn0,
+        )
+        # c_relearn0: fork relearning step in review queue, no preset steps left (recall-governed)
+        col.db.execute(
+            "update cards set type = 3, queue = 2, left = 0, due = ?, ivl = 1 where id = ?",
+            today,
+            c_relearn0,
+        )
+        # c_step_future: preset step timer NOT yet due (must stay blocked even if recall <= target)
+        col.db.execute(
+            "update cards set type = 3, queue = 2, left = 1001, due = ?, ivl = 1, data = ? where id = ?",
+            today,
+            json.dumps({"s": 0.01, "d": 7.0, "dr": 0.9, "decay": 0.157, "lrt": now_s - 60, "review_step_secs": 3600}),
+            c_step_future,
+        )
+        # c_step_past: preset step timer ALREADY due (must be due even if recall > target and due > today)
+        col.db.execute(
+            "update cards set type = 1, queue = 2, left = 1001, due = ?, ivl = 1, data = ? where id = ?",
+            today + 5,
+            json.dumps({"s": 20.0, "d": 5.0, "dr": 0.9, "decay": 0.157, "lrt": now_s - 7200, "review_step_secs": 600}),
+            c_step_past,
+        )
+
+        state_dir = os.path.join(WORK, "rev-steps-state")
+        session = Session(col, state_dir, config={"model": "sm118", "instant_model": "sm113", "presets_without_a_choice_use_rwkv": False})
+        session.start()
+        check(session.ready, f"session failed to start: {session.last_error}")
+
+        # 1. All 5 cards are loaded as review-queue candidates with correct ctype/step metadata & real engine scores.
+        for cid in cids:
+            check(cid in session.cards, f"card {cid} missing from session.cards")
+            check(cid in session.scores, f"card {cid} missing real engine score")
+        check(session._query_item(c_normal) == c_normal, "type=2 uses bare int fast path")
+        check(session._query_item(c_learn0) == {"card": c_learn0, "state": "learning"}, "type=1 queries with learning state")
+        check(session._query_item(c_relearn0) == {"card": c_relearn0, "state": "relearning"}, "type=3 queries with relearning state")
+        check(session.cards[c_step_future].step_secs == 3600, "future step_secs parsed")
+        check(session.cards[c_step_past].step_secs == 600, "past step_secs parsed")
+        check(session.cards[c_relearn0].step_secs is None, "left=0 has no preset step timer")
+
+        # 2. Controlled scores to verify exact eligibility across tree_counts, pick, due_uncapped_count, and search:
+        #    c_normal=0.95 (above target -> NOT due)
+        #    c_learn0=0.40 (below target -> DUE)
+        #    c_relearn0=0.30 (below target -> DUE)
+        #    c_step_future=0.20 (below target, BUT preset step timer in future -> BLOCKED)
+        #    c_step_past=0.99 (above target, BUT preset step timer expired -> DUE)
+        with session._lock:
+            session.scores.update({
+                c_normal: 0.95,
+                c_learn0: 0.40,
+                c_relearn0: 0.30,
+                c_step_future: 0.20,
+                c_step_past: 0.99,
+            })
+            session.scores_at = time.time()
+            session._version += 1
+        session._pick_cache = None
+
+        patch.install(lambda: session)
+        try:
+            tree = col.sched.deck_due_tree(alpha)
+            queued = col.sched.get_queued_cards(fetch_limit=1)
+            uncapped = session.due_uncapped_count(alpha, [alpha])
+            # Expected due: c_relearn0 (0.30), c_learn0 (0.40), c_step_past (0.99 via timer) -> 3 total.
+            check(tree.review_count == 3, f"tree.review_count expected 3, got {tree.review_count}")
+            check(queued.review_count == 3, f"queued.review_count expected 3, got {queued.review_count}")
+            check(uncapped == 3, f"due_uncapped_count expected 3, got {uncapped}")
+            check(len(queued.cards) == 1 and queued.cards[0].card.id == c_relearn0, f"expected c_relearn0 first, got {queued.cards[0].card.id if queued.cards else None}")
+            check(session.queue_ids == [c_relearn0, c_learn0, c_step_past], f"unexpected queue order: {session.queue_ids}")
+
+            # Daily minimum must NOT pull c_step_future (blocked by future preset step timer),
+            # only c_normal (above target, no preset step timer).
+            settings.write_deck_review_minimum(col, alpha, deck_override=5, today_override=None, today_active=False)
+            session.settings_changed(decks=False)
+            tree_min = col.sched.deck_due_tree(alpha)
+            queued_min = col.sched.get_queued_cards(fetch_limit=1)
+            check(tree_min.review_count == 4, f"tree with minimum=5 expected 4 (not pulling blocked step), got {tree_min.review_count}")
+            check(queued_min.review_count == 4, f"queued with minimum=5 expected 4, got {queued_min.review_count}")
+            check(c_step_future not in session.queue_ids, "future preset step must not be pulled for daily minimum")
+            settings.write_deck_review_minimum(col, alpha, deck_override=0, today_override=None, today_active=False)
+            session.settings_changed(decks=False)
+
+            # 3. Searches (`is:rwkv:due`, `is:due`, `prop:rwkv:r>=0`, `is:rwkv-curve:due`)
+            all_r = searches.translate(col, session, "deck:Alpha prop:rwkv:r>=0", col.find_cards, col.build_search_string)
+            found_r = set(col.find_cards(all_r)) if all_r else set()
+            check(set(cids) <= found_r, f"prop:rwkv:r>=0 missing queue=2 type 1/3 cards: {set(cids) - found_r}")
+
+            due_q = searches.translate(col, session, "deck:Alpha is:rwkv:due", col.find_cards, col.build_search_string)
+            found_due = set(col.find_cards(due_q)) if due_q else set()
+            check(c_step_future not in found_due, "is:rwkv:due must exclude future review_step_secs card")
+            check(c_step_past in found_due, "is:rwkv:due must include expired review_step_secs card")
+
+            plain_due_q = searches.translate(col, session, "deck:Alpha is:due", col.find_cards, col.build_search_string)
+            found_plain_due = set(col.find_cards(plain_due_q)) if plain_due_q else set()
+            check(c_step_future not in found_plain_due, "is:due must exclude future review_step_secs card")
+            check(c_step_past in found_plain_due, "is:due must include expired review_step_secs card")
+
+            curve_due_q = searches.translate(col, session, "deck:Alpha is:rwkv-curve:due", col.find_cards, col.build_search_string)
+            found_curve_due = set(col.find_cards(curve_due_q)) if curve_due_q else set()
+            check(not ({c_learn0, c_relearn0, c_step_future, c_step_past} & found_curve_due), "is:rwkv-curve:due only matches type=2 cards")
+
+            # 4. scheduler_api.project & workload.inputs include queue=2 type 1/3 cards
+            proj = scheduler_api.project(session, "deck:Alpha", [0])
+            check(proj["status"] == "ready", f"project status={proj['status']}")
+            proj_ids = {item["card_id"] for item in proj["cards"]}
+            check(set(cids) <= proj_ids, f"project missing queue=2 type 1/3 cards: {set(cids) - proj_ids}")
+
+            wl = workload.inputs(col, "deck:Alpha", include_new=False)
+            wl_states = {item.card: item.spec["state"] for item in wl}
+            check(wl_states.get(c_learn0) == "learning", f"workload state for type=1: {wl_states.get(c_learn0)}")
+            check(wl_states.get(c_relearn0) == "relearning", f"workload state for type=3: {wl_states.get(c_relearn0)}")
+
+            # 5. Answering c_relearn0 (Good) and c_learn0 (Again) transitions both cleanly to type=2, queue=2
+            with session._lock:
+                session.scores.update({c_normal: 0.95, c_learn0: 0.40, c_relearn0: 0.30, c_step_future: 0.20, c_step_past: 0.99})
+                session._version += 1
+            session._pick_cache = None
+            q1 = col.sched.get_queued_cards(fetch_limit=1)
+            check(q1.cards[0].card.id == c_relearn0, "picked c_relearn0 to answer")
+            card_r = col.get_card(c_relearn0)
+            card_r.start_timer()
+            col.sched.answer_card(col.sched.build_answer(card=card_r, states=q1.cards[0].states, rating=3))
+            after_r = col.get_card(c_relearn0)
+            check(after_r.type == 2 and after_r.queue == 2, f"after Good on c_relearn0: type={after_r.type} queue={after_r.queue}")
+
+            with session._lock:
+                session.scores.update({c_normal: 0.95, c_learn0: 0.40, c_relearn0: 0.99, c_step_future: 0.20, c_step_past: 0.99})
+                session._version += 1
+            session._pick_cache = None
+            q2 = col.sched.get_queued_cards(fetch_limit=1)
+            check(q2.cards[0].card.id == c_learn0, f"picked c_learn0 to answer, got {q2.cards[0].card.id}")
+            card_l = col.get_card(c_learn0)
+            card_l.start_timer()
+            col.sched.answer_card(col.sched.build_answer(card=card_l, states=q2.cards[0].states, rating=1))
+            after_l = col.get_card(c_learn0)
+            check(after_l.type == 2 and after_l.queue == 2, f"after Again on c_learn0: type={after_l.type} queue={after_l.queue}")
+        finally:
+            patch.uninstall()
+    finally:
+        if session is not None:
+            session.close()
+        col.close()
+
+
 def main() -> None:
     col_path = os.path.join(WORK, "base.anki2")
     synthetic.build(col_path)
@@ -232,6 +423,7 @@ def main() -> None:
     test_custom_study_and_congrats(col_path)
     test_calibration_window_sql_and_metrics(col_path)
     test_status_helpers()
+    test_review_queue_learning_and_relearning_steps(col_path)
     print(f"ok: {checks} checks")
 
 
