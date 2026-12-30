@@ -371,6 +371,7 @@ class RwkvDashboard:
         get_config: Callable[[], dict[str, Any]],
         get_model_now: Callable[[Any], tuple[str, str]],
         build_cache: Callable[[], None],
+        get_runtime: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.mw = mw
         self.monitor = monitor
@@ -380,6 +381,7 @@ class RwkvDashboard:
         self.get_config = get_config
         self.get_model_now = get_model_now
         self.build_cache = build_cache
+        self.get_runtime = get_runtime
 
         aqt.dialogs._dialogs.setdefault(
             RwkvDashboardDialog.DIALOG_KEY, [RwkvDashboardDialog, None]
@@ -522,6 +524,7 @@ class RwkvDashboardDialog(QDialog):
             session=self.owner.get_session(),
             config=self.owner.get_config(),
             state_dir=str(self.folder),
+            runtime=self.owner.get_runtime() if self.owner.get_runtime is not None else None,
         )
         if self.failure:
             text += f"\ndashboard_metrics_error={self.failure}\n"

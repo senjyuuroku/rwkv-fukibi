@@ -628,8 +628,53 @@ def bridge() -> None:
         s.attr(host, "_launch_webview", lambda: pages.append(Page("page-4")))
         six = transport([], [])
         check(six.alive(), "then the web view is tried again")
-        six.close()
+
+        # Connected worker keeps a quiet/throttled hidden host page from being killed
+        # while no host command is pending (iOS WKWebView hidden-page throttling).
+        s.attr(wasm_engine, "_PAGE_GONE_AFTER", 1.0)
+        s.attr(wasm_engine, "_PAGE_SILENT_AFTER", 1.0)
+        check(pages[-1].commands.get(timeout=5)["cmd"] == "spawn", "page-4 took spawn command")
+        time.sleep(0.3)
+        live_sock = socket.create_connection(("127.0.0.1", pages[-1].port))
+        live_sock.sendall(f"GET /t/{pages[-1].token}/e/{six.eid}/next?ack=0 HTTP/1.0\r\n\r\n".encode())
+        check(until(lambda: six.connected(), 2.0) is not None, "worker holding /next is connected")
+        pages[-1].leave()
+        time.sleep(1.8)
+        check(six.alive() and wasm_engine.host_active(), "quiet hidden page does not kill an actively connected worker when no commands are pending")
+        live_sock.close()
+        took = until(lambda: not six.alive() and not wasm_engine.host_active(), 10.0)
+        check(took is not None, f"once the worker also disconnects, the dead page is torn down ({took} s)")
+
+        # OS suspend/resume jump: when monotonic time jumps across _watch's sleep and the
+        # listening socket is still alive, stale lost/idle timestamps get a fresh grace window.
+        pages.clear()
+        s.attr(host, "_launch_webview", lambda: pages.append(Page("page-5")))
+        s.attr(wasm_engine, "_PAGE_GONE_AFTER", 3.0)
+        s.attr(wasm_engine, "_WORKER_GONE_AFTER", 3.0)
+        resumed = transport([], [])
+        check(pages[-1].commands.get(timeout=5)["cmd"] == "spawn", "page-5 took spawn command")
+        real_mono = time.monotonic
+        offset = [0.0]
+        s.attr(wasm_engine.time, "monotonic", lambda: real_mono() + offset[0])
+        host._page_lost_at = real_mono() - 0.1
+        resumed._lost_at = real_mono() - 0.1
+        offset[0] = 120.0  # simulate 2-minute iOS background suspension
+        time.sleep(0.8)
+        check(resumed.alive() and wasm_engine.host_active(), "monotonic jump after OS suspend refreshes grace timers instead of killing a healthy engine")
+        s.attr(wasm_engine.time, "monotonic", real_mono)
+        resumed.close()
         host.shutdown()
+
+        # Startup failures are logged with UTC timestamps, and host_diagnostics reports host state.
+        log_file = os.path.join(WORK, "wasm-start.log")
+        s.attr(host, "_launch_webview", lambda: (_ for _ in ()).throw(RuntimeError("webview unavailable")))
+        why_log = refused(lambda: wasm_engine.WasmTransport(engine.wasm_path() or "", {}, {}, lambda _b: None, lambda: None, log_path=log_file))
+        check("webview unavailable" in why_log, f"start error raised ({why_log!r})")
+        with open(log_file, encoding="utf8") as fh:
+            logged = fh.read()
+        check("Z [wasm " in logged and "start error: webview unavailable" in logged, f"startup failure logged with UTC timestamp ({logged!r})")
+        hd = wasm_engine.host_diagnostics()
+        check(isinstance(hd, dict) and hd.get("active") is False and hd.get("transports") == 0, f"host_diagnostics reports inactive host ({hd})")
         check(not wasm_engine.host_active(), "shut down")
 
 

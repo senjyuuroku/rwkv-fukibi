@@ -57,6 +57,7 @@ except ImportError:  # the anki library without the app (tests)
     mw = None  # type: ignore[assignment]
 
 if mw is not None:
+    import sys
     import threading
     import time
 
@@ -77,6 +78,7 @@ if mw is not None:
     # "RWKV state will be unavailable until you build it").
     _declined = False
     _failed = False  # a start failed: no other is tried by itself (the user is told once)
+    _last_start_error: str | None = None
     _asking: Any = None  # the question that is open, with the session it is about
     # Nothing starts by itself while this is set: another model was saved and
     # the question whether to build its state is open, or the engine is being
@@ -88,9 +90,38 @@ if mw is not None:
     # one that was lost soon after its own start (`_engine_lost`), and when
     # the one in use was taken into use: by the clock that does not go back.
     _came_back: list[float] = []
+    _start_retries: list[float] = []
     _in_use_since = 0.0
     AGAIN_SOON = 60.0  # lost within so many seconds of its start: counted
     AGAIN_WITHIN, AGAIN_TIMES = 600.0, 3  # so often in so many seconds, and then no more
+    START_RETRY_MS = 2500
+
+    def _permanent_wasm_error(text: str) -> bool:
+        low = text.lower()
+        return any(
+            tok in low
+            for tok in (
+                "out of memory",
+                "no webassembly",
+                "no webassembly simd",
+                "not the one this add-on was made with",
+                "qtwebengine is unavailable",
+                "no qapplication",
+            )
+        )
+
+    def _runtime_state() -> dict[str, Any]:
+        return {
+            "pending": _pending is not None,
+            "pending_status": getattr(_pending, "status", None) if _pending is not None else None,
+            "failed": _failed,
+            "declined": _declined,
+            "asking": _asking is not None,
+            "hold": _hold,
+            "last_start_error": _last_start_error,
+            "came_back": len(_came_back),
+            "start_retries": len(_start_retries),
+        }
     _model_question: Any = None  # that question's window, while it is open
     _progress: Any = None  # the window that says how far a build is
     _store: Any = None  # (I11) the stored predictions of the open collection
@@ -124,7 +155,7 @@ if mw is not None:
         state brought back after a change to decks or presets.
         `explicit`: asked for by the user, also after a build was declined.
         `then`: called with the session when it is ready."""
-        global _pending, _declined, _failed
+        global _pending, _declined, _failed, _last_start_error
         if _pending is not None or _session is not None or mw.col is None:
             return
         config = _config()
@@ -132,6 +163,8 @@ if mw is not None:
             return
         if explicit:
             _declined = _failed = False
+            _last_start_error = None
+            _start_retries.clear()
         if _declined or _failed or (_hold and not explicit) or not _in_use():
             return
         if not mw.col.v3_scheduler():
@@ -157,7 +190,7 @@ if mw is not None:
                 mw.taskman.run_on_main(lambda: _progress_told(session, done_, total))
 
         def done(future: Any) -> None:
-            global _session, _pending, _declined, _failed, _in_use_since
+            global _session, _pending, _declined, _failed, _last_start_error, _in_use_since
             wanted = _pending is session  # not stopped meanwhile
             if wanted:
                 _pending = None
@@ -174,6 +207,23 @@ if mw is not None:
             except Exception as err:
                 session.close(save=False)
                 if wanted:
+                    err_text = str(err)
+                    _last_start_error = err_text
+                    now = time.monotonic()
+                    _start_retries[:] = [at for at in _start_retries if now - at < AGAIN_WITHIN]
+                    if (
+                        engine_mode() == WASM
+                        and not _permanent_wasm_error(err_text)
+                        and len(_start_retries) < AGAIN_TIMES
+                    ):
+                        _start_retries.append(now)
+                        _redraw_counts()
+                        _notify_status()
+                        QTimer.singleShot(
+                            START_RETRY_MS,
+                            lambda b=build, t=then: _start(build=b, then=t),
+                        )
+                        return
                     _failed = True
                     tooltip(f"{prompts.NOT_RECOVERED if build == 'recover' else prompts.NOT_BUILT} ({err})", period=8000)
                     _redraw_counts()
@@ -182,6 +232,8 @@ if mw is not None:
             if not wanted or mw.col is None:
                 session.close(save=False)
                 return
+            _last_start_error = None
+            _start_retries.clear()
             # decks, options and cards may have been changed while it started
             session.settings_changed()
             if _recorder is not None:
@@ -446,10 +498,17 @@ if mw is not None:
         if store is not None:
             store.close()
 
+    def _clear_transient_failure() -> None:
+        global _failed
+        if _failed and engine_mode() == WASM and _last_start_error and not _permanent_wasm_error(_last_start_error):
+            _failed = False
+            _start_retries.clear()
+
     def _reopened(*_args: Any) -> None:
         if mw.col is not None:
             mw.col._rwkv_fukibi_attached = None  # (Anki's new connection has nothing attached)
         _open_store()
+        _clear_transient_failure()
         _start()
 
     def _model_now(col: Any) -> tuple[str, str]:
@@ -462,11 +521,17 @@ if mw is not None:
 
     def _opened(*_args: Any) -> None:
         """A profile was opened: what was declined in the one before does not count."""
-        global _declined, _failed, _hold
+        global _declined, _failed, _hold, _last_start_error
         _declined = _failed = _hold = False
+        _last_start_error = None
+        _came_back.clear()
+        _start_retries.clear()
         _open_store()
         if first_run.due(mw.pm.profile):
             QTimer.singleShot(0, lambda: _first_run(then=_start))
+        elif sys.platform in ("ios", "android"):
+            # Let Kioku finish presenting its main window before creating the hidden WebView.
+            QTimer.singleShot(0, _start)
         else:
             _start()
 
@@ -592,6 +657,7 @@ if mw is not None:
                 pass
         # also when a start was under way: it may have read the log mid-sync
         _stop()
+        _clear_transient_failure()
         _start()
 
     def _engine_lost(session: Any) -> None:
@@ -762,7 +828,7 @@ if mw is not None:
     def _show_window() -> None:
         from .dialog import Dialog
 
-        Dialog(lambda: _session, _restart, __name__, _build_cache, _presets_changed, _state_dir).exec()
+        Dialog(lambda: _session, _restart, __name__, _build_cache, _presets_changed, _state_dir, _runtime_state).exec()
 
     patch.install(lambda: _session)
     patch.install_congrats_gui(lambda: _session)
@@ -784,6 +850,7 @@ if mw is not None:
         get_config=_config,
         get_model_now=_model_now,
         build_cache=_build_cache,
+        get_runtime=_runtime_state,
     )
     cardinfo.install(lambda: _session, lambda: _pending is not None, _default_on)
     searches.install(lambda: _session, lambda: _pending, _default_on)

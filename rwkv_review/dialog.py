@@ -61,15 +61,17 @@ class Dialog(QDialog):
         build_cache: Callable[[], None] | None = None,
         on_presets_changed: Callable[[], None] | None = None,
         get_state_dir: Callable[[], str | None] | None = None,
+        get_runtime: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(mw)
-        self.get_session, self.restart, self.addon, self._build_cache, self._on_presets_changed, self._get_state_dir = (
+        self.get_session, self.restart, self.addon, self._build_cache, self._on_presets_changed, self._get_state_dir, self._get_runtime = (
             get_session,
             restart,
             addon,
             build_cache,
             on_presets_changed,
             get_state_dir,
+            get_runtime,
         )
         self.setWindowTitle("RWKV review order")
         self.resize(640, 360)
@@ -282,6 +284,7 @@ class Dialog(QDialog):
             session=self.get_session(),
             config=config,
             state_dir=state_dir,
+            runtime=self._get_runtime() if self._get_runtime is not None else None,
         )
         box = QDialog(self)
         box.setWindowTitle("RWKV review order — Diagnostics")

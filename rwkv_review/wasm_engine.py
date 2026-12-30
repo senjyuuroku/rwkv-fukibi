@@ -213,7 +213,31 @@ _HOST_HTML = """<!doctype html>
   self.rwkvWorkers = workers;
   var lastSeq = 0;
 
-  function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+  var wakeTimer = null;
+  function sleep(ms) {
+    return new Promise(function (res) {
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        if (wakeTimer === finish) wakeTimer = null;
+        clearTimeout(t);
+        res();
+      }
+      var t = setTimeout(finish, ms);
+      wakeTimer = finish;
+    });
+  }
+  function wake() {
+    if (wakeTimer) wakeTimer();
+  }
+  try {
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible") wake();
+    });
+    window.addEventListener("pageshow", wake);
+    window.addEventListener("focus", wake);
+  } catch (e) {}
 
   function postError(id, msg) {
     try {
@@ -862,6 +886,7 @@ _WS_KEY = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # (RFC 6455: what a WebSocket'
 # two requests). Long: on desktop its requests wait for the Qt main thread,
 # which Anki may keep for a while.
 _PAGE_SILENT_AFTER = 60.0
+_SUSPEND_JUMP = 2.0  # a 0.5 s watchdog sleep taking longer than this means the OS suspended the process
 _RETRY_AFTER = 10.0  # after a web view that did not come up: this long until the next try
 _LISTEN_CHECK = 3.0  # how often the server's own socket is tried (`_WasmHost._listens`)
 _MAX_BODY = 1 << 31
@@ -1395,21 +1420,61 @@ class _WasmHost:
     def _watch(self, server: Any) -> None:
         """Finds workers and pages that hung up and did not come back, and a
         server nothing can reach any more."""
-        checked = time.monotonic()
+        checked = prev = time.monotonic()
         while self._server is server:
             time.sleep(0.5)
             now = time.monotonic()
-            if now - checked >= _LISTEN_CHECK:
+            jumped = now - prev > _SUSPEND_JUMP
+            prev = now
+            if jumped or now - checked >= _LISTEN_CHECK:
                 checked = now
                 if not self._listens(server):
                     # (its page and workers cannot reach it: new ones are made by the next engine)
                     self._page_gone(server, "the server's socket was taken away (the app was in the background)", wait=False)
                     return
-            for transport in list(self._transports.values()):
+            transports = list(self._transports.values())
+            if jumped:
+                # The OS suspended the process (e.g., iOS app backgrounding or screen lock)
+                # while monotonic time kept advancing: give the resumed web view and workers
+                # a fresh reconnect grace window instead of killing them on the first tick.
+                if self._page_lost_at is not None:
+                    self._page_lost_at = now
+                if self._page_idle_at is not None:
+                    self._page_idle_at = now
+                for transport in transports:
+                    transport.note_resume(now)
+                continue
+            for transport in transports:
                 transport.check(now)
+            # On iOS/mobile WKWebView, a hidden 0x0 host page can have its background fetch
+            # paused even while its Web Worker is still connected and actively working. If a
+            # worker is connected and no spawn/kill command is waiting for the page, refresh
+            # the page's grace timestamps so a brief gap between worker polls cannot kill it.
+            worker_connected = any(t.connected() for t in transports) and not self._cmds
+            if worker_connected:
+                if self._page_lost_at is not None:
+                    self._page_lost_at = now
+                if self._page_idle_at is not None:
+                    self._page_idle_at = now
+                continue
             lost, idle = self._page_lost_at, self._page_idle_at
             if self._page_polls == 0 and ((lost is not None and now - lost > _PAGE_GONE_AFTER) or (idle is not None and now - idle > _PAGE_SILENT_AFTER)):
                 self._page_gone(server, "the web view stopped")
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Privacy-safe summary of the WebAssembly host state."""
+        with self._lock:
+            failed = None if self._failed is None else self._failed[1]
+            return {
+                "active": self._server is not None,
+                "ready": self._ready.is_set(),
+                "starting": self._starting is not None,
+                "transports": len(self._transports),
+                "page_polls": self._page_polls,
+                "pending_cmds": len(self._cmds),
+                "failed": failed,
+                "errors": list(self.errors)[-5:],
+            }
 
     # -- the engines
 
@@ -1487,6 +1552,11 @@ def host_active() -> bool:
     return _HOST.active()
 
 
+def host_diagnostics() -> dict[str, Any]:
+    """Privacy-safe summary of the WebAssembly host state for diagnostics."""
+    return _HOST.diagnostics()
+
+
 _EOF = object()  # in place of a file operation's answer: the engine has stopped
 
 
@@ -1539,12 +1609,19 @@ class WasmTransport:
         self.last_seen = time.monotonic()
         self.last_error: str | None = None
 
-        _HOST.ensure_started()
+        try:
+            _HOST.ensure_started()
+        except Exception as err:
+            self.log(f"start error: {err}")
+            raise
         _HOST.register(self)
         if not wait_event(self._ready, 60.0):
+            self.log("start error: WebAssembly engine worker did not start in time")
             self.close(0)
             raise RuntimeError("WebAssembly engine worker did not start in time")
         if self._ready_error:
+            if self.last_error != self._ready_error:
+                self.log(f"start error: {self._ready_error}")
             self.close(0)
             raise RuntimeError(self._ready_error)
 
@@ -1566,6 +1643,15 @@ class WasmTransport:
         self.life_line = False
         if self._alive and not self._closed:
             self._lost_at = time.monotonic()
+
+    def connected(self) -> bool:
+        """Whether this worker currently has an active connection to the server."""
+        return self._alive and not self._closed and (self._polls > 0 or self.life_line)
+
+    def note_resume(self, now: float) -> None:
+        """Refreshes the worker's lost-connection grace timer after an OS suspend."""
+        if self._lost_at is not None:
+            self._lost_at = now
 
     def check(self, now: float) -> None:
         """Called now and then: a worker that hung up while it waited for
@@ -1665,8 +1751,9 @@ class WasmTransport:
         if not self._log_path:
             return
         try:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             with open(self._log_path, "a", encoding="utf8") as f:
-                f.write(f"[wasm {self.eid}] {message}\n")
+                f.write(f"{stamp} [wasm {self.eid}] {message}\n")
         except OSError:
             pass
 

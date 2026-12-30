@@ -491,6 +491,8 @@ class Session:
                     raise EngineError("stopped while starting")
                 self.load_candidates()
             self.refresh_all(block=True)
+            if not self._closed and (self.engine is None or not self.engine.alive()):
+                raise EngineError(self.last_error or "the engine stopped while predicting recall")
         self.timings["predict"] = time.time() - predicting
         self.timings["start"] = time.time() - started
         if self._closed:
@@ -1296,7 +1298,8 @@ class Session:
                     return False
                 try:
                     fresh.update(engine.query(query_items[index : index + size], int(time.time() * 1000)))
-                except EngineError:
+                except EngineError as err:
+                    self.last_error = str(err)
                     return False
             with self._lock:
                 if self._pass_cancel.is_set():

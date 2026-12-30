@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Any, Callable, Mapping
 
-from . import engine, history, models, patch, settings
+from . import engine, history, models, patch, settings, wasm_engine
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _LOG_TAIL_BYTES = 4096
@@ -42,20 +42,7 @@ def _anki_version() -> str:
         return "unknown"
 
 
-def _safe_scalar(val: Any) -> Any:
-    """Keep scalars and short lists/dicts of scalars; drop arbitrary strings."""
-    if val is None or isinstance(val, (bool, int, float)):
-        return val
-    if isinstance(val, str):
-        return val if len(val) <= 64 else f"<str len={len(val)}>"
-    if isinstance(val, list):
-        return [_safe_scalar(v) for v in val[:16]]
-    if isinstance(val, dict):
-        return {str(k): _safe_scalar(v) for k, v in list(val.items())[:32]}
-    return type(val).__name__
-
-
-def _sanitize_log(raw: str, state_dir: str | None) -> list[str]:
+def _path_replacements(state_dir: str | None) -> list[tuple[str, str]]:
     replacements: list[tuple[str, str]] = []
     if state_dir:
         replacements.append((os.path.abspath(state_dir), "<state_dir>"))
@@ -65,14 +52,35 @@ def _sanitize_log(raw: str, state_dir: str | None) -> list[str]:
     home = os.path.expanduser("~")
     if home and home != "~" and home != os.path.sep:
         replacements.append((home, "<home>"))
+    return replacements
+
+
+def _sanitize_text(text: str, replacements: list[tuple[str, str]]) -> str:
+    for old, new in replacements:
+        if old in text:
+            text = text.replace(old, new)
+    return text
+
+
+def _safe_scalar(val: Any, *, max_str: int = 64, replacements: list[tuple[str, str]] = ()) -> Any:
+    """Keep scalars and short lists/dicts of scalars; drop arbitrary strings."""
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        if replacements:
+            val = _sanitize_text(val, replacements)
+        return val if len(val) <= max_str else f"<str len={len(val)}>"
+    if isinstance(val, list):
+        return [_safe_scalar(v, max_str=max_str, replacements=replacements) for v in val[:16]]
+    if isinstance(val, dict):
+        return {str(k): _safe_scalar(v, max_str=max_str, replacements=replacements) for k, v in list(val.items())[:32]}
+    return type(val).__name__
+
+
+def _sanitize_log(raw: str, state_dir: str | None) -> list[str]:
+    replacements = _path_replacements(state_dir)
     lines = raw.splitlines()[-_LOG_TAIL_LINES:]
-    out: list[str] = []
-    for line in lines:
-        for old, new in replacements:
-            if old in line:
-                line = line.replace(old, new)
-        out.append(line)
-    return out
+    return [_sanitize_text(line, replacements) for line in lines]
 
 
 def _read_engine_log(state_dir: str | None) -> list[str]:
@@ -114,12 +122,30 @@ def _tree_map(tree: Any) -> dict[int, tuple[int, int, int, int, bool]]:
     return out
 
 
+def _state_file_summary(state_dir: str | None) -> str | None:
+    if not state_dir or not os.path.isdir(state_dir):
+        return None
+    entries: list[str] = []
+    try:
+        for name in sorted(os.listdir(state_dir)):
+            path = os.path.join(state_dir, name)
+            if os.path.isfile(path):
+                try:
+                    entries.append(f"{name}={os.path.getsize(path)}B")
+                except OSError:
+                    entries.append(f"{name}=?")
+    except OSError:
+        return None
+    return ", ".join(entries) if entries else "(empty)"
+
+
 def collect(
     col: Any = None,
     profile: Mapping[str, Any] | None = None,
     session: Any = None,
     config: Mapping[str, Any] | None = None,
     state_dir: str | None = None,
+    runtime: Mapping[str, Any] | None = None,
 ) -> str:
     """Builds a plain-text, privacy-safe diagnostic snapshot."""
     lines: list[str] = []
@@ -155,6 +181,14 @@ def collect(
     # --- Session & engine ---
     lines.append("")
     lines.append("--- session ---")
+    replacements = _path_replacements(state_dir)
+    if runtime:
+        lines.append("runtime: " + json.dumps(_safe_scalar(dict(runtime), max_str=240, replacements=replacements), sort_keys=True))
+    if engine.engine_mode() == engine.WASM:
+        lines.append("wasm_host: " + json.dumps(_safe_scalar(wasm_engine.host_diagnostics(), max_str=240, replacements=replacements), sort_keys=True))
+    files_line = _state_file_summary(state_dir)
+    if files_line is not None:
+        lines.append(f"state_files: {files_line}")
     if session is None:
         lines.append("session=None")
     else:

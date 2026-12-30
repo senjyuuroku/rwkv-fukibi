@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(common.assemble(WORK)))
 from anki.collection import Collection  # noqa: E402
 from anki.scheduler_pb2 import CongratsInfoResponse, CustomStudyRequest  # noqa: E402
 
-from rwkv_review import diagnostics, metrics, patch, retrievability_cache, scheduler_api, searches, settings, status, workload  # noqa: E402
+from rwkv_review import diagnostics, engine, metrics, patch, retrievability_cache, scheduler_api, searches, settings, status, workload  # noqa: E402
 from rwkv_review.session import Session  # noqa: E402
 
 checks = 0
@@ -416,6 +416,55 @@ def test_review_queue_learning_and_relearning_steps(col_path: str) -> None:
         col.close()
 
 
+def test_diagnostics_runtime_and_start_failure(base_path: str) -> None:
+    """Verify diagnostics includes runtime/state_files when session=None, and
+    Session.start() fails instead of marking ready=True if refresh_all loses the engine."""
+    state_dir = os.path.join(WORK, "diag-state")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "model.state"), "wb") as fh:
+        fh.write(b"12345")
+    with open(os.path.join(state_dir, "model.json"), "w", encoding="utf8") as fh:
+        fh.write("{}")
+    err_msg = f"the engine stopped at {os.path.expanduser('~')}/secret: the web view stopped"
+    report = diagnostics.collect(
+        col=None,
+        profile=None,
+        session=None,
+        config={"presets_without_a_choice_use_rwkv": True},
+        state_dir=state_dir,
+        runtime={"pending": False, "failed": True, "declined": False, "last_start_error": err_msg},
+    )
+    check("runtime:" in report and '"failed": true' in report, f"diagnostics reports runtime flags when session=None ({report})")
+    check("<home>/secret" in report and os.path.expanduser("~") not in report, "diagnostics sanitizes home path in runtime errors")
+    check("state_files: model.json=2B, model.state=5B" in report, f"diagnostics lists state_files sizes ({report})")
+
+    # Session.start() must not mark ready=True if refresh_all(block=True) kills/loses the engine.
+    work = os.path.join(WORK, "start_fail.anki2")
+    shutil.copy(base_path, work)
+    col = Collection(work)
+    sess = Session(col, os.path.join(WORK, "start-fail-state"), {"model": "sm113", "precision": "compact_lowrank", "presets_without_a_choice_use_rwkv": True})
+    try:
+        orig_query = engine.Engine.query
+
+        def failing_query(self, cards, now_ms, timeout=60.0):
+            self.close(0)
+            raise engine.EngineError("the engine did not answer")
+
+        engine.Engine.query = failing_query  # type: ignore[method-assign]
+        try:
+            raised = ""
+            try:
+                sess.start()
+            except engine.EngineError as err:
+                raised = str(err)
+            check("did not answer" in raised and not sess.ready, f"Session.start raises instead of marking ready=True when initial refresh kills engine ({raised!r}, ready={sess.ready})")
+        finally:
+            engine.Engine.query = orig_query  # type: ignore[method-assign]
+    finally:
+        sess.close(save=False)
+        col.close()
+
+
 def main() -> None:
     col_path = os.path.join(WORK, "base.anki2")
     synthetic.build(col_path)
@@ -424,6 +473,7 @@ def main() -> None:
     test_calibration_window_sql_and_metrics(col_path)
     test_status_helpers()
     test_review_queue_learning_and_relearning_steps(col_path)
+    test_diagnostics_runtime_and_start_failure(col_path)
     print(f"ok: {checks} checks")
 
 
